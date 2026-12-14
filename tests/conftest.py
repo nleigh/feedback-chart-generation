@@ -5,17 +5,14 @@ import gc
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 import pytest
 
 if "CI" in os.environ:
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-    if "RUNNER_TEMP" in os.environ and "PYTEST_XDIST_WORKER" in os.environ:
-        cache = (
-            Path(os.environ["RUNNER_TEMP"])
-            / "numba"
-            / os.environ["PYTEST_XDIST_WORKER"]
-        )
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        cache = Path(tempfile.gettempdir()) / "chart-numba" / str(os.getpid())
         os.environ["NUMBA_CACHE_DIR"] = str(cache)
 
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")

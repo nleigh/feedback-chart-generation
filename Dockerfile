@@ -5,8 +5,8 @@ RUN npm ci
 COPY gui/ ./
 RUN npm run build
 
-# NVIDIA CUDA 12.8 runtime base image for PyTorch ML execution
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
+# NVIDIA CUDA 13.0 runtime base image for PyTorch ML execution
+FROM nvidia/cuda:13.0.2-cudnn-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
@@ -47,6 +47,7 @@ WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:0.11.17 /uv /uvx /bin/
 
 # Copy dependency definition and package metadata required by pyproject.toml
+COPY integrations/basic-pitch-onnx ./integrations/basic-pitch-onnx
 COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY licenses ./licenses
 COPY uv.lock ./

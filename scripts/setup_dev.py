@@ -18,8 +18,6 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sync = ["uv", "sync", "--locked", "--python", "3.11.15", "--extra", "dev"]
-    if sys.platform == "win32":
-        sync += ["--no-install-package", "tensorflow-io-gcs-filesystem"]
     subprocess.run(sync, cwd=root, check=True)
     if args.full:
         python = (
@@ -38,6 +36,11 @@ def main() -> None:
                 "-r",
                 "requirements-dev-cpu.txt",
             ],
+            cwd=root,
+            check=True,
+        )
+        subprocess.run(
+            ["uv", "pip", "check", "--python", str(environment.joinpath(*python))],
             cwd=root,
             check=True,
         )

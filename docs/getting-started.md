@@ -5,7 +5,7 @@
 - Install **uv** for Python and package management. On Windows, run `winget install --id astral-sh.uv --exact`, then reopen PowerShell. [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
 - Install **FFmpeg** for audio workflows. On Windows, download a build linked by FFmpeg, extract it, and add its `bin` directory to `PATH`. Check that both `ffmpeg -version` and `ffprobe -version` work. [FFmpeg downloads](https://ffmpeg.org/download.html)
 - Install **Node.js with npm** to build Chart Studio. Use Node.js 24 LTS or a maintained Node.js 22 release at or above 22.13. [Node.js downloads](https://nodejs.org/en/download)
-- Install a **CUDA 12.8-compatible NVIDIA driver** for CUDA inference. Check it with `nvidia-smi`. uv downloads the project's CUDA PyTorch wheels with the ML extra. [NVIDIA driver downloads](https://www.nvidia.com/en-us/drivers/)
+- Install a **CUDA 13.0-compatible NVIDIA driver** for CUDA inference. Check it with `nvidia-smi`. uv downloads the project's CUDA PyTorch wheels with the ML extra. [NVIDIA driver downloads](https://www.nvidia.com/en-us/drivers/)
 
 `pyproject.toml` declares the project and its extras using standard Python metadata and setuptools. `uv.lock` pins the resolved environment and CUDA package source. The repository uses uv and has no `poetry.lock` or Poetry-specific setup. `requirements.txt` and `requirements-ml.txt` are convenience entry points for pip that select the `runtime` and `ml` extras.
 
@@ -18,26 +18,25 @@
 | **Core (default)** | `uv sync --locked --no-dev` | Minimal FeedPak creation, schema/interval validation (`feedback-chart-generation validate`), and diagnostics (`doctor`). |
 | **Runtime** | `uv sync --locked --extra runtime` | FastAPI dependencies and CPU chart editing. Use the [Windows runtime command](first-chart.md#edit-and-export-in-studio-on-a-cpu) when applicable. Upload transcription requires the ML extra. |
 | **Development** | `uv run --no-project --python 3.11.15 python scripts/setup_dev.py` | Contributor tools for lightweight checks. Add `--full` for the CPU test stack used by CI. |
-| **GPU / ML and tests** | `uv sync --locked --extra dev --extra ml` | Locked CUDA 12.8 PyTorch, Torchaudio, TorchVision, Demucs, WhisperX, training libraries, and test tools. See the Windows command below. |
+| **GPU / ML and tests** | `uv sync --locked --extra dev --extra ml` | Locked CUDA 13.0 PyTorch, Torchaudio, TorchVision, Demucs, WhisperX, training libraries, and test tools. See the Windows command below. |
 | **Gemma Training** | `uv sync --locked --extra gemma` | Transformers, PEFT, TRL, and QLoRA dependencies (Linux / WSL2). |
 
 ### Windows x64 development and ML setup
 
-From the repository root, use uv to download Python 3.11.15, install into `.venv`, and check the CUDA build. The Windows lock includes `tensorflow-io-gcs-filesystem` through the Basic Pitch dependency chain. That package has no compatible Windows x64 distribution at the locked version, so the Windows command skips it. Use Linux or [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) if you need that TensorFlow component.
+From the repository root, use uv to download Python 3.11.15, install into `.venv`, and check the CUDA build.
 
 ```powershell
 uv python install 3.11.15
-uv sync --locked --python 3.11.15 --extra dev --extra ml --no-install-package tensorflow-io-gcs-filesystem
+uv sync --locked --python 3.11.15 --extra dev --extra ml
 uv run --no-sync python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 uv run --no-sync pre-commit install
 ```
 
 The CUDA wheel is several gigabytes. `torch.cuda.is_available()` reports whether the installed build can see a usable CUDA device. Keep `--no-sync` on commands in this environment so uv uses the dependencies installed by the Windows command above.
 
-The full checks also exercise optional audio metadata, YourMT3+, GP5, and RoFormer code. The versions below install alongside the Windows lock. The Audio Separator version here covers the cached-stem test. Use the checkpoint provider's compatible runtime when running a live separation.
+The full checks also exercise optional audio metadata, YourMT3+, GP5, and RoFormer code. These libraries are included in the locked ML extra. Use the checkpoint provider's compatible runtime when running a live separation.
 
 ```powershell
-uv pip install audio-separator==0.30.2 onnx==1.19.0 torch==2.8.0+cu128 numpy==1.26.4 ml-dtypes==0.2.0 protobuf==4.25.9 mutagen==1.48.1 mt3-infer==0.2.0 PyGuitarPro==0.11
 uv run --no-sync mypy src
 uv run --no-sync python -c "from pathlib import Path; Path('scratch').mkdir(exist_ok=True)"
 uv run --no-sync python -m pytest -n 4 --no-cov --basetemp scratch/pytest-windows

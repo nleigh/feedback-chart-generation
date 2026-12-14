@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 import time
 
 
@@ -38,11 +37,16 @@ def launch_vllm_daemon(
         The running daemon process object.
     """
     command = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
+        "uvx",
+        "--python",
+        "3.11",
+        "--from",
+        "vllm==0.35.0",
+        "vllm",
+        "serve",
         model,
+        "--host",
+        "127.0.0.1",
         "--gpu-memory-utilization",
         str(gpu_memory_utilization),
         "--max-model-len",
@@ -76,7 +80,7 @@ def launch_vllm_daemon(
 
     if process.poll() is not None:
         raise RuntimeError(
-            f"vLLM failed to start. Ensure vllm is installed and HF_TOKEN is set for {model}."
+            f"vLLM failed to start. Ensure uvx is installed and HF_TOKEN is set for {model}."
         )
 
     return process

@@ -127,3 +127,16 @@ class TestSavePitchJson:
     def test_returns_absolute_path(self, sample_stem_path):
         output = save_pitch_json(sample_stem_path)
         assert os.path.isabs(output)
+
+
+def test_inference_on_synthetic_concert_a(tmp_path: Path) -> None:
+    """Run the real model and decoder on a generated two-second tone."""
+    import numpy as np
+    import soundfile as sf
+
+    audio = tmp_path / "tone.wav"
+    rate = 22050
+    seconds = np.arange(2 * rate) / rate
+    sf.write(audio, 0.35 * np.sin(2 * np.pi * 440 * seconds), rate)
+    notes = extract_pitch(str(audio))["notes"]
+    assert any(note["midi"] == 69 for note in notes)

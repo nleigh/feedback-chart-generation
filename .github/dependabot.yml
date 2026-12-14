@@ -9,6 +9,14 @@ updates:
     schedule:
       interval: "weekly"
   - package-ecosystem: "uv"
+    versioning-strategy: lockfile-only
+    groups:
+      pytorch:
+        patterns: ["torch", "torchvision", "torchaudio"]
+      transcription:
+        patterns: ["whisperx", "faster-whisper", "ctranslate2", "audio-separator", "numpy", "onnx-weekly"]
+      test-tools:
+        patterns: ["pytest", "pytest-*"]
     directory: "/"
     schedule:
       interval: "weekly"

@@ -8,12 +8,12 @@ weights. The evaluation uses Viterbi fingering and DSP technique rules.
 ## 1. Set up the environment
 
 Use an NVIDIA GPU with at least 8 GiB free for the small batch in this example.
-Install `uv`, FFmpeg and FFprobe, and a CUDA 12.8-compatible driver. Run the
+Install `uv`, FFmpeg and FFprobe, and a CUDA 13.0-compatible driver. Run the
 commands from the repository root. [Windows setup](getting-started.md#downloads)
 
 ```powershell
 uv python install 3.11.15
-uv sync --locked --python 3.11.15 --extra ml --no-install-package tensorflow-io-gcs-filesystem
+uv sync --locked --python 3.11.15 --extra ml
 uv run --no-sync python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 ```
 

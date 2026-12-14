@@ -1,1 +1,2 @@
+./integrations/basic-pitch-onnx
 -e .[ml]

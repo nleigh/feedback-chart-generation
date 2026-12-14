@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -22,11 +21,16 @@ def test_launch_vllm_daemon(mock_popen: MagicMock, mock_sleep: MagicMock) -> Non
     )
 
     expected_cmd = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
+        "uvx",
+        "--python",
+        "3.11",
+        "--from",
+        "vllm==0.35.0",
+        "vllm",
+        "serve",
         "test-model",
+        "--host",
+        "127.0.0.1",
         "--gpu-memory-utilization",
         "0.5",
         "--max-model-len",
@@ -64,11 +68,16 @@ def test_launch_vllm_daemon_with_lora_string(
     )
 
     expected_cmd = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
+        "uvx",
+        "--python",
+        "3.11",
+        "--from",
+        "vllm==0.35.0",
+        "vllm",
+        "serve",
         "test-model",
+        "--host",
+        "127.0.0.1",
         "--gpu-memory-utilization",
         "0.7",
         "--max-model-len",
@@ -105,11 +114,16 @@ def test_launch_vllm_daemon_disable_lora_and_list_modules(
     )
 
     expected_cmd = [
-        sys.executable,
-        "-m",
-        "vllm.entrypoints.openai.api_server",
-        "--model",
+        "uvx",
+        "--python",
+        "3.11",
+        "--from",
+        "vllm==0.35.0",
+        "vllm",
+        "serve",
         "test-model",
+        "--host",
+        "127.0.0.1",
         "--gpu-memory-utilization",
         "0.7",
         "--max-model-len",
