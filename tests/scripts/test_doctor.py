@@ -1,0 +1,67 @@
+"""Tests for environment diagnostic doctor script."""
+
+from __future__ import annotations
+
+
+import sys
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from scripts.doctor import inspect_project
+from src.utils import doctor
+
+
+class TestDoctor:
+    """Validate diagnostics output structure and tool reporting."""
+
+    def test_direct_script_from_outside_checkout(self, tmp_path):
+        script = Path(__file__).resolve().parents[2] / "scripts/doctor.py"
+        result = subprocess.run(
+            [sys.executable, "-I", str(script)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        report = json.loads(result.stdout)
+        assert isinstance(report["python_supported"], bool)
+
+    def test_inspect_project_structure(self) -> None:
+        report = inspect_project()
+        assert "python" in report
+        assert "python_supported" in report
+        assert "modules" in report
+        assert "tools" in report
+        assert "checkpoint" in report
+        assert "ai_models" in report
+
+        assert report["python_supported"] == (sys.version_info[:2] == (3, 11))
+        assert report["modules"]["fastapi"] is True
+        assert report["modules"]["pydantic"] is True
+
+    def test_override_with_wrong_digest_fails_preflight(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        checkpoint = tmp_path / "kong.pth"
+        checkpoint.write_bytes(b"not the expected checkpoint")
+        config = Path(__file__).resolve().parents[2] / "configs/first_chart.yaml"
+        with pytest.raises(SystemExit) as failure:
+            doctor.main(
+                [
+                    "--pipeline-config",
+                    str(config),
+                    "--stage1-ckpt",
+                    str(checkpoint),
+                    "--stage1-sha256",
+                    "0" * 64,
+                ]
+            )
+        assert failure.value.code == 1
+        preflight = json.loads(capsys.readouterr().out)["preflight"]
+        assert preflight["stage1_sha256_verified"] is False
+        assert any("SHA-256 mismatch" in problem for problem in preflight["missing"])
+        assert "kong_stage1" in preflight["components"]

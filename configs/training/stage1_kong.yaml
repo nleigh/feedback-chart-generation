@@ -1,0 +1,7 @@
+target: stage1
+architecture: kong_crnn
+precision: fp32_tf32
+batch_size: 4
+grad_accum: 2
+epochs: 16
+lr: 0.000030

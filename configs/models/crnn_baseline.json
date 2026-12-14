@@ -1,0 +1,32 @@
+{
+  "model_id": "crnn-baseline-v1",
+  "model_type": "GuitarTabCRNN",
+  "version": "2.0.0",
+  "checkpoint_path": "checkpoints/crnn_baseline.pt",
+  "checkpoint_sha256": "3e72fcac80cf22ed43c64a2aba0b25223f212bda500fa2b37554b848995515ba",
+  "baseline_report_path": "reports/baselines/crnn_baseline.json",
+  "fret_threshold": 0.3,
+  "onset_threshold": 0.3,
+  "preprocessing": {
+    "sample_rate": 22050,
+    "hop_length": 512,
+    "n_bins": 168,
+    "bins_per_octave": 24,
+    "fmin_hz": 82.4068892282175,
+    "scale": "cqt"
+  },
+  "architecture": {
+    "encoder": "TabCNN",
+    "sequence_model": "TransformerEncoder",
+    "d_model": 768,
+    "n_heads": 8,
+    "num_layers": 4,
+    "dim_feedforward": 3072,
+    "dropout": 0.1,
+    "num_strings": 6,
+    "num_fret_classes": 22
+  },
+  "qualified": false,
+  "qualification_status": "NO_GO",
+  "qualification_reason": "Historical baseline report is invalid pending regeneration; recorded mean string-fret F1 is 0.0062. Checkpoint availability and reload reproducibility do not establish accuracy."
+}

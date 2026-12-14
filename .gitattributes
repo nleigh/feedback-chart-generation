@@ -1,0 +1,8 @@
+*.py text eol=lf
+*.md text eol=lf
+licenses/*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+configs/models/*.json text eol=lf
+reports/baselines/**/*.json text eol=lf

@@ -1,0 +1,8 @@
+description: Demucs Draft
+separator: htdemucs_6s
+stage1_backend: kong_stage1
+stage1_window_seconds: 6
+corroborator: "off"
+fret_decoder: viterbi_only
+max_notes_per_chunk: 24
+qa_mode: none

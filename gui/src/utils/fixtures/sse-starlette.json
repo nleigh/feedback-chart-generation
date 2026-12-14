@@ -1,0 +1,9 @@
+{
+  "encoder": "sse-starlette 3.4.8",
+  "wire": ": keepalive\r\nid: 17\r\nevent: heartbeat\r\ndata: {\r\ndata:   \"stage\": \"crnn\",\r\ndata:   \"progress\": 0.5,\r\ndata:   \"message\": \"Guitare: é\"\r\ndata: }\r\nretry: 5000\r\n\r\n",
+  "expected": {
+    "event": "heartbeat",
+    "data": "{\n  \"stage\": \"crnn\",\n  \"progress\": 0.5,\n  \"message\": \"Guitare: é\"\n}",
+    "id": "17"
+  }
+}

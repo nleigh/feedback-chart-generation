@@ -1,0 +1,69 @@
+# CLI & Interactive Chart Studio
+
+## Unified CLI (`feedback-chart-generation`)
+
+The core wheel includes both charting argument parsers and supports long-audio planning with local media tools. Full transcription still needs the provisioned specialist runtime described in [Getting Started](getting-started.md).
+
+Installing the package exposes the `feedback-chart-generation` entrypoint with subcommands for charting, long-audio splitting, serving, diagnostics, and archive validation:
+
+```bash
+# Inspect Python, native tools, and specialist checkpoint readiness
+feedback-chart-generation doctor
+
+# Validate one or more .feedpak containers (works in minimal core install)
+feedback-chart-generation validate output/my_song.feedpak
+
+# Chart a single song (<= 10 minutes) via the V10 specialist workflow
+feedback-chart-generation chart "path/to/song.wav" --title "Song" --artist "Artist"
+
+# Split and batch-chart long recordings (> 10 minutes: live sets, concerts, albums)
+feedback-chart-generation chart-long "path/to/live_set.mp3" --title "Live Set" --artist "Artist" --plan-only
+feedback-chart-generation chart-long "path/to/live_set.mp3" --title "Live Set" --artist "Artist"
+
+# Start the FastAPI backend server on 127.0.0.1:8000
+feedback-chart-generation serve --host 127.0.0.1 --port 8000
+```
+
+Legacy top-level batch flags (`--audio`, `--input_dir`, `--output_dir`) remain supported for orchestrator batch workflows.
+
+## Pipeline presets and exporters
+
+`chart` and `chart-long` accept `--preset default|fast|low_vram|full_band`, `--pipeline-config path.yaml`, and `--exporters feedpak,musicxml,gp5`. The local YAML overrides the built-in preset. Explicit flags override both. Run `list-models --json` to see registered IDs and local readiness.
+
+```bash
+uv run --no-sync feedback-chart-generation list-models
+uv run --no-sync feedback-chart-generation chart "path/to/song.wav" --preset full_band --exporters feedpak,gp5 --qa-mode none
+uv run --no-sync feedback-chart-generation chart-long "path/to/session.wav" --preset low_vram --exporters musicxml --qa-mode none
+```
+
+Fast Draft uses native Kong pitch detection and Viterbi without AudioFret. Demucs Draft uses the same route with Demucs and shorter Kong windows. Full Band enables automatic drum, piano, and karaoke arrangements and includes GP5. See the [package downloads](getting-started.md#model-downloads-and-verification) for optional runtimes and the [plugin guide](extending-models-and-stages.md) for custom model IDs.
+
+## Specialist Song Charting Options (`scripts/chart_song.py`)
+
+Key options when charting via `feedback-chart-generation chart` or `python scripts/chart_song.py`:
+
+- `--separator auto|roformer|demucs`: Stem separation backend (`auto` prefers `BS-Roformer-SW` and falls back to `htdemucs_6s`).
+- `--lead-rhythm-sep auto|on|off`: Stereo azimuth & co-panned Lead-vs-Rhythm guitar isolation.
+- `--corroborator auto|muscriptor|yourmt3|off`: Secondary neural AMT corroborator (`auto` uses role-aware `MuScriptor-Large` LoRA when installed, with `YourMT3+` fallback).
+- `--melody-mode adaptive|instrument|vocal`: Controls vocal-to-guitar melody following (`adaptive` preserves loop-build intros, carries confident vocal phrases over stable accompaniment, and yields to active instrumental attacks).
+- `--compact-grips`: Opt-in exact-pitch revoicing to tighten wide fretboard stretches across ringing notes and nearby attacks.
+- `--qa-mode none|local|frontier|both`: Select optional post-transcription QA review (`none` skips LLM/VLM passes).
+- `--sync-feedback`: Copy the validated `.feedpak` directly into a local FeedBack library folder.
+
+## Long Recordings (> 10 Minutes)
+
+Never feed >10-minute recordings directly into single-song transcription. `chart-long` (`scripts/chart_long_audio.py`) probes audio via `ffprobe`, splits on embedded chapters, `--timestamps` tracklists/`.cue` sheets, `ffmpeg silencedetect` gaps, or fixed 4–8 minute intervals, and runs each segment in an isolated subprocess with resumable state in `long_audio_manifest.json` (`--plan-only`, `--split-only`, `--parts "1-3,7"`).
+
+## Interactive Chart Studio (`make run-gui`)
+
+Build Studio, then launch the UI and API on the same port. For example, open `http://127.0.0.1:8765` after running:
+
+```bash
+make gui-build
+feedback-chart-generation studio --port 8765
+```
+
+Inside **Chart Studio** (`gui/src/ChartStudio.jsx` + `src/studio/chart_studio.py`), you can:
+- Upload audio or open generated `.feedpak` packages.
+- Audition synchronized multi-stem audio (`guitar`, `bass`, `drums`, `vocals`, minus-one backing).
+- Click/drag notes, switch pitch-locked string/fret voicings, inspect layer badges (`R·` rhythm, `B·` bass, `V·` vocal), run deterministic grip audits, adjust capo/bends, and export schema-validated `.feedpak` archives.

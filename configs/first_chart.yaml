@@ -1,0 +1,7 @@
+description: First Chart (isolated guitar)
+separator: none
+stage1_backend: kong_stage1
+corroborator: "off"
+fret_decoder: viterbi_only
+technique_classifier: dsp_rules
+qa_mode: none

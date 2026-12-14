@@ -1,0 +1,178 @@
+{
+  "contract_version": "crnn-artifact-v1",
+  "model_id": "crnn-baseline-v1",
+  "checkpoint_path": "../../checkpoints/crnn_baseline.pt",
+  "checkpoint_sha256": "3e72fcac80cf22ed43c64a2aba0b25223f212bda500fa2b37554b848995515ba",
+  "runtime": {
+    "architecture": {
+      "encoder": "TabCNN",
+      "channels": [
+        32,
+        64,
+        128,
+        128,
+        128
+      ],
+      "kernels": [
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "strides": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "paddings": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "pool_kernels": [
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "pool_strides": [
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          2,
+          1
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "sequence_model": "TransformerEncoder",
+      "d_model": 768,
+      "n_heads": 8,
+      "num_layers": 4,
+      "dim_feedforward": 3072,
+      "dropout": 0.1,
+      "activation": "relu",
+      "norm_first": false,
+      "position_encoding": "sinusoidal-local-window-v1",
+      "rnn_input_dim": 1280
+    },
+    "preprocessing": {
+      "version": "mono-cqt-maxref-db-v1",
+      "sample_rate": 22050,
+      "hop_length": 512,
+      "n_bins": 168,
+      "bins_per_octave": 24,
+      "fmin_hz": 82.4068892282175,
+      "mono": true,
+      "source_audio": "isolated_guitar",
+      "amplitude_reference": "whole-recording-maximum",
+      "top_db": 80.0,
+      "layout": "frames,bins"
+    },
+    "output": {
+      "num_strings": 6,
+      "num_fret_classes": 22,
+      "fret_class_start": 1,
+      "num_supported_frets": 20,
+      "activation": "independent-sigmoid",
+      "onset_head_used": false,
+      "layout": "frames,strings,frets"
+    },
+    "inference": {
+      "chunk_size": 1000,
+      "overlap": 100,
+      "stitching": "linear-probability-v1"
+    },
+    "decoder": {
+      "version": "peak-plateau-conflict-resolution-v1",
+      "threshold": 0.3,
+      "adaptive": false,
+      "min_threshold": 0.25,
+      "use_biomechanical": false,
+      "merge_gap_frames": 2
+    },
+    "label_contract_version": "canonical-clipped-intervals-v3",
+    "onset_metric_version": "max-cardinality-min-distance-v2",
+    "note_contract_version": "canonical-note-coordinates-v1",
+    "event_metric_version": "note-events-max-cardinality-min-distance-v1"
+  },
+  "quality_report": null
+}

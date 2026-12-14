@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a crash, packaging bug, CLI error, or Chart Studio defect.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove names, local paths, keys, tokens, private URLs
+        and identifying metadata. Never upload recordings, checkpoints, archives,
+        full logs or environment files. Prefer a minimal synthetic example.
+        Report security issues privately using SECURITY.md.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, preset/flags, or Studio action (do not attach copyrighted audio).
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment (`feedback-chart-generation doctor` output)
+      description: Review and redact OS, Python version, GPU/VRAM, and `doctor` output.
+      render: json
+    validations:
+      required: false

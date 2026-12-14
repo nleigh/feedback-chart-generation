@@ -1,0 +1,6 @@
+target: technique-head
+architecture: mlp
+precision: fp32
+epochs: 350
+lr: 0.03
+seed: 2026

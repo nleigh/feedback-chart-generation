@@ -1,0 +1,71 @@
+model_id: "google/gemma-4-12b-it"
+quantization:
+  use_4bit: true
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_compute_dtype: "bfloat16"
+
+lora:
+  r: 32
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+training:
+  learning_rate: 2.0e-4
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.03
+  weight_decay: 0.01
+  gradient_checkpointing: true
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  max_seq_length: 4096
+  output_dir: "checkpoints/gemma_qlora_production"
+
+prompt:
+  include_reasoning: false
+  response_format: "json"
+
+dataset:
+  train_ratio: 0.70
+  val_ratio: 0.15
+  test_ratio: 0.15
+  seed: 42
+
+sweep:
+  ranks:
+    - 8
+    - 16
+    - 32
+  alphas:
+    - 16
+    - 32
+    - 64
+  learning_rates:
+    - 1.0e-4
+    - 2.0e-4
+    - 5.0e-4
+  dropouts:
+    - 0.01
+    - 0.05
+    - 0.10
+  metric: "val_string_fret_f1"
+  goal: "maximize"
+
+hardware_profiles:
+  rtx5090:
+    gpu_name: "NVIDIA GeForce RTX 5090"
+    vram_gb: 31.84
+    compute_dtype: "bfloat16"
+    per_device_train_batch_size: 2
+    gradient_accumulation_steps: 4
+    gradient_checkpointing: true
+    use_4bit: true
+    quant_type: "nf4"

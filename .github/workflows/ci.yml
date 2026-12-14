@@ -1,0 +1,163 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master, "feat/*", "refactor/*" ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      NUMBA_NUM_THREADS: '1'
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11"]
+
+    steps:
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/lib/node_modules
+
+      - name: Install system audio tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install system audio tools (Windows)
+        if: runner.os == 'Windows'
+        run: choco install -y ffmpeg --no-progress
+
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install contributor tools
+        run: |
+          python -m pip install uv==0.11.17
+          uv run --no-project --python 3.11.15 python scripts/setup_dev.py
+
+      - name: Verify Studio without ML dependencies
+        run: uv run --no-sync python -m pytest -o addopts= tests/api/test_server.py::TestServer::test_demo_edit_and_export_without_charting_runtime
+
+      - name: Install CPU test dependencies
+        run: |
+          uv run --no-project --python 3.11.15 python scripts/setup_dev.py --full
+
+      - name: Run Ruff Linting
+        run: uv run --no-sync ruff check .
+
+      - name: Run Ruff Formatting Check
+        run: uv run --no-sync ruff format --check .
+
+      - name: Run Strict Type Checking
+        run: uv run --no-sync mypy src
+
+      - name: Run Unit and Contract Tests
+        run: |
+          uv run --no-sync python -c "from pathlib import Path; Path('scratch').mkdir(exist_ok=True)"
+          uv run --no-sync python -m pytest -n 2 --basetemp scratch/pytest-ci --durations=10 -o faulthandler_timeout=150 -vv --tb=short
+
+      - name: Check sources and reviewed licenses
+        run: uv run --no-sync python scripts/check_distribution.py
+
+      - name: Validate Packaging and Environment Contract
+        run: |
+          uv run --no-sync python scripts/ci_check.py --full
+
+  frontend:
+    name: Frontend lint, test, and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Install dependencies
+        working-directory: gui
+        run: npm ci
+
+      - name: Audit production dependencies
+        working-directory: gui
+        run: npm audit --omit=dev
+
+      - name: Lint, test, and build
+        working-directory: gui
+        run: |
+          npm run lint
+          npm run test
+          npm run build
+
+  docker-build:
+    name: Build Docker Container
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/lib/node_modules
+
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build Docker Image
+        run: >-
+          docker buildx build --provenance=false --output=type=cacheonly
+          --tag feedback-chart-pipeline:latest --file ./Dockerfile .
+
+  redis-recovery:
+    name: Redis worker recovery
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-timeout 3s --health-retries 10
+    env:
+      FEEDBACK_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11"
+      - run: python -m pip install redis pytest pytest-asyncio pytest-xdist
+      - run: python -m pytest -o addopts= -m integration tests/deployment/test_redis_worker_recovery.py

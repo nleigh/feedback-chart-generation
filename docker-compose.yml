@@ -1,0 +1,126 @@
+services:
+  api:
+    init: true
+    build: .
+    container_name: feedback-api
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [default, backend]
+    volumes:
+      - "${AUDIO_INPUT_DIR:-./data/input}:/app/data/input"
+      - "./data:/app/data"
+      - "${TART_TRIAL_DIR:-./data/tart-trial}:/app/scratch/tart-trial"
+      - "${HOST_CACHE_DIR:-./data/cache}:/home/appuser/.cache"
+      - "${MODELS_DIR:-./data/models}:/models:ro"
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - PIPELINE_ENV=production
+      - API_DEPLOYMENT_MODE=${API_DEPLOYMENT_MODE:-local}
+      - API_AUTH_REQUIRED=true
+      - API_TOKEN=${API_TOKEN:-}
+      - API_TOKENS=${API_TOKENS:-}
+      - API_PUBLIC_ORIGIN=${API_PUBLIC_ORIGIN:-}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-}
+      - CRNN_MODEL_CONTRACT=${CRNN_MODEL_CONTRACT:-/models/crnn_artifact.json}
+      - CRNN_ALLOW_UNQUALIFIED_DIAGNOSTICS=0
+      - MODELS_DIR=/models
+      - FEEDBACK_TART_TRIAL=/app/scratch/tart-trial
+      - FEEDBACK_GPU_LOCK_PATH=/app/data/.gpu.lock.oslock
+      - RS_GPU_LOCK_PATH=/app/data/.gpu.lock
+      - VLLM_API_BASE=http://llama-server:8080/v1
+      - VLM_BASE_URL=http://llama-server:8080/v1
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    command: ["uvicorn", "src.api.server:app", "--host", "0.0.0.0", "--port", "8000", "--ws-max-size", "65536", "--ws-max-queue", "16"]
+
+  worker:
+    init: true
+    build: .
+    networks: [default, backend]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - "${AUDIO_INPUT_DIR:-./data/input}:/app/data/input"
+      - "./data:/app/data"
+      - "${TART_TRIAL_DIR:-./data/tart-trial}:/app/scratch/tart-trial"
+      - "${HOST_CACHE_DIR:-./data/cache}:/home/appuser/.cache"
+      - "${MODELS_DIR:-./data/models}:/models:ro"
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - PIPELINE_ENV=production
+      - CRNN_MODEL_CONTRACT=${CRNN_MODEL_CONTRACT:-/models/crnn_artifact.json}
+      - CRNN_ALLOW_UNQUALIFIED_DIAGNOSTICS=0
+      - MODELS_DIR=/models
+      - FEEDBACK_TART_TRIAL=/app/scratch/tart-trial
+      - FEEDBACK_GPU_LOCK_PATH=/app/data/.gpu.lock.oslock
+      - RS_GPU_LOCK_PATH=/app/data/.gpu.lock
+      - VLLM_API_BASE=http://llama-server:8080/v1
+      - VLM_BASE_URL=http://llama-server:8080/v1
+    command: ["python", "-m", "src.orchestration.distributed_worker"]
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: feedback-redis
+    networks: [backend]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - "redis-data:/data"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Opt-in Phase-B local QA server (never start concurrently with PyTorch transcription on a single GPU).
+  # Launch explicitly with: docker compose --profile local-qa up llama-server
+  llama-server:
+    profiles: ["local-qa"]
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: llama-server
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks: [backend]
+    volumes:
+      - "${MODELS_DIR:-./data/models}:/models:ro"
+    command: ["-m", "${LLM_MODEL_PATH:-/models/gemma-4-12b-it-Q8_0.gguf}", "--host", "0.0.0.0", "--port", "8080", "-c", "4096", "-ngl", "99"]
+
+volumes:
+  redis-data:
+
+networks:
+  backend:
+    internal: true

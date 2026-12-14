@@ -1,0 +1,42 @@
+{
+  "version": "1.0.0",
+  "description": "Open, song-disjoint golden evaluation corpus template for FeedPak chart generation models.",
+  "assets": [
+    {
+      "id": "corpus_train_01",
+      "song_id": "open_guitar_train_01",
+      "title": "Open Guitar Study 1",
+      "artist": "Open Corpus",
+      "split": "train",
+      "license": "CC-BY-4.0",
+      "sha256": "475f1b599234cdef1f3fd53af3d0ca8e20f07c1e0902eafaeabe5b3dd86c0dad",
+      "filename": "open_guitar_train_01.wav",
+      "file_size_bytes": 2535350,
+      "source": "Open Guitar Audio Golden Set"
+    },
+    {
+      "id": "corpus_val_01",
+      "song_id": "open_guitar_val_01",
+      "title": "Open Guitar Study 2",
+      "artist": "Open Corpus",
+      "split": "validation",
+      "license": "CC-BY-4.0",
+      "sha256": "effe835e9f730292342f6c2af0a5ac45352c4073f7a25b679b937ba71040494e",
+      "filename": "open_guitar_val_01.wav",
+      "file_size_bytes": 3592831,
+      "source": "Open Guitar Audio Golden Set"
+    },
+    {
+      "id": "corpus_test_01",
+      "song_id": "open_guitar_test_01",
+      "title": "Open Guitar Study 3",
+      "artist": "Open Corpus",
+      "split": "test",
+      "license": "CC-BY-4.0",
+      "sha256": "c33d845af5ad81fe652f18c0cf510832b1eff1ea4b3aa2a210061cb632eb0458",
+      "filename": "open_guitar_test_01.wav",
+      "file_size_bytes": 3729091,
+      "source": "Open Guitar Audio Golden Set"
+    }
+  ]
+}

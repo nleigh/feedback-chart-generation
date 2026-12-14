@@ -1,0 +1,5 @@
+description: Fast Draft
+stage1_backend: kong_stage1
+corroborator: "off"
+fret_decoder: viterbi_only
+qa_mode: none

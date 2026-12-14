@@ -1,0 +1,28 @@
+# CRNN Full Training Configuration
+dataset:
+  h5_path: "test_data/guitar_tab_train_100.h5"
+  sequence_length: 200
+  stride: 100
+  augment: true
+  max_pitch_shift: 4
+  evaluation_manifest: null
+  seed: 42
+
+training:
+  epochs: 50
+  learning_rate: 0.0001
+  batch_size: 64
+  workers: 4
+  positive_weight: 10.0
+  fret_threshold: 0.5
+  onset_threshold: 0.5
+  onset_loss_weight: 1.0
+  fret_loss_weight: 1.0
+  precision: "bf16-mixed"
+  compile_model: false
+  freeze_cnn: false
+  checkpoint_dir: "checkpoints"
+  save_top_k: 3
+  early_stopping_patience: 10
+  live_metrics_path: "gui/public/metrics.json"
+  manifest_path: "checkpoints/run_manifest.json"

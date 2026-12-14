@@ -1,0 +1,5 @@
+target: role-classifier
+architecture: logistic
+precision: fp32
+epochs: 800
+lr: 0.05

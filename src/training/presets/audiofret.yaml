@@ -1,0 +1,8 @@
+target: audiofret
+architecture: audio_conditioned_t5
+precision: bf16
+batch_size: 12
+epochs: 18
+lr: 0.000020
+wise_alpha: 0.7
+playability_aux_weight: 0.15

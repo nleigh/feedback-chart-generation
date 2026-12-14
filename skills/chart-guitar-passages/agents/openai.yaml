@@ -1,0 +1,4 @@
+interface:
+  display_name: "Chart Guitar Passages"
+  short_description: "Draft short guitar tabs and review them in context"
+  default_prompt: "Use $chart-guitar-passages to chart a short guitar passage, then revisit its timing and fingering with a longer phrase."

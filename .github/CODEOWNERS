@@ -1,0 +1,7 @@
+# Global owners
+* @nleigh
+
+# Security and supply chain
+/security/ @nleigh
+/Dockerfile @nleigh
+/.github/workflows/ @nleigh

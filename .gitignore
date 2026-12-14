@@ -1,0 +1,122 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.lib-dynload
+*.pyo
+
+# Virtual environments
+.venv/
+.venv311/
+venv/
+env/
+ENV/
+
+# Pytest
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+
+# Type checking
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Linting / formatting
+.ruff_cache/
+.flake8
+flake8_errors.txt
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Build / distribution
+build/
+dist/
+bin/
+obj/
+*.egg-info/
+*.egg
+.eggs/
+node_modules/
+gui/node_modules/
+.uv-cache/
+
+# PDM / Poetry / Pipenv
+.pdm.toml
+pdm.lock
+poetry.lock
+Pipfile.lock
+
+# Test data & temporary binary audio/log files
+/test_data/*
+!test_data/golden_corpus_manifest.json
+!test_data/README.md
+*.wav
+*.mp3
+*.mp4
+*.ogg
+*.flac
+*.m4a
+*.opus
+*.mid
+*.midi
+*.gp5
+*.gp4
+*.gp3
+*.gpx
+*.musicxml
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.gguf
+*.h5
+*.log
+downloads/
+.browser-*/
+.browser-admission.lock
+dummy*
+sine*
+
+# Generated artifacts
+*.sloppak
+*.feedpak
+output/
+processed_hashes.txt
+scratch/
+scratchpad/
+logs/
+checkpoints/
+lightning_logs/
+gui/public/metrics.json
+data/checkpoint*
+data/staging/
+data/output/
+data/distributed/
+benchmark_artifacts/
+.worktrees/
+data/reviews/
+
+# Local-only operator toolkit & session configs (kept on disk, never committed)
+/local_tools/
+/.opencode/

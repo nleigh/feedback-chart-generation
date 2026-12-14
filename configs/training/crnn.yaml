@@ -1,0 +1,6 @@
+target: crnn
+architecture: guitar_tab_crnn
+precision: bf16
+batch_size: 64
+epochs: 50
+lr: 0.000100

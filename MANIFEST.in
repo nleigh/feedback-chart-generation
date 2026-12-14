@@ -1,0 +1,20 @@
+include LICENSE THIRD_PARTY_NOTICES.md README.md pyproject.toml
+recursive-include licenses *.txt *.md
+recursive-include feedback_chart_generation *.py
+recursive-include src *.py
+include scripts/tart_transcribe.py scripts/extract_vocal_melody.py skills/chart-guitar-passages/scripts/candidates.py
+recursive-include src/pipeline/presets *.yaml
+recursive-include src/training/presets *.yaml
+prune tests
+prune test_data
+prune data
+prune reports
+prune docs
+prune milestones
+prune checkpoints
+prune tools
+prune gui
+prune .worktrees
+prune .implementation-worktree
+prune .review-worktree
+global-exclude *.pyc *.pyo __pycache__

@@ -1,0 +1,15 @@
+# Deterministic Tiny-Set CRNN Overfit Gate Configuration
+dataset:
+  mode: synthetic
+  sequence_length: 80
+  num_windows: 2
+
+training:
+  epochs: 80
+  learning_rate: 0.003
+  positive_weight: 10.0
+  fret_threshold: 0.5
+  seed: 42
+  target_f1: 0.95
+  target_onset_f1: 0.95
+  checkpoint_dir: "checkpoints/overfit"

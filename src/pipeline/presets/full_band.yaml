@@ -1,0 +1,5 @@
+description: Full Band
+drums_mode: auto
+piano_mode: auto
+karaoke_mode: auto
+exporters: [feedpak, musicxml, gp5]

@@ -1,0 +1,32 @@
+name: Transcription / Playability Report
+description: Report a systematic pitch, onset, fingering, or technique issue on authorized or open-dataset audio.
+labels: ["transcription"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove names, local paths, keys, tokens, private URLs
+        and identifying metadata. Never upload recordings, checkpoints, archives,
+        full logs or environment files. Prefer a minimal synthetic example.
+        Report security issues privately using SECURITY.md.
+  - type: textarea
+    id: issue
+    attributes:
+      label: Musical / acoustic symptom
+      description: Describe the passage characteristics (tuning, tone, tempo, instrument role) and observed chart error.
+    validations:
+      required: true
+  - type: input
+    id: preset
+    attributes:
+      label: Pipeline preset & flags
+      placeholder: "--preset default --separator auto --stage1-backend tart --qa-mode none"
+    validations:
+      required: true
+  - type: checkboxes
+    id: rights
+    attributes:
+      label: Input authorization
+      options:
+        - label: I confirm I will not upload copyrighted audio or tabs to this issue.
+          required: true

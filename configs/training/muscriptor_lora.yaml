@@ -1,0 +1,7 @@
+target: muscriptor-lora
+architecture: large
+precision: bf16
+batch_size: 2
+grad_accum: 8
+epochs: 6
+lr: 0.000100

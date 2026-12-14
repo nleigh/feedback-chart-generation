@@ -1,0 +1,198 @@
+// @vitest-environment jsdom
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import ChartStudio from './ChartStudio';
+
+const MOCK_CHART_LIST = {
+  charts: [
+    {
+      chart_id: 'thinkin-bout-you-abc123',
+      filename: 'Justice Der - Thinkin Bout You (TART Lead).feedpak',
+      source_dir: 'output',
+      title: 'Thinkin Bout You',
+      artist: 'Justice Der',
+      duration: 326.0,
+      note_count: 2,
+      stems: ['guitar', 'full', 'backing'],
+    },
+  ],
+};
+
+const MOCK_CHART_DATA = {
+  chart_id: 'thinkin-bout-you-abc123',
+  filename: 'Justice Der - Thinkin Bout You (TART Lead).feedpak',
+  title: 'Thinkin Bout You',
+  artist: 'Justice Der',
+  duration: 326.0,
+  capo: 0,
+  open_midi: [40, 45, 50, 55, 59, 64],
+  arrangement_id: 'lead',
+  arrangement_name: 'Lead / Solo Guitar (TART V8)',
+  arrangements: [
+    { id: 'lead', name: 'Lead / Solo Guitar (TART V8)' },
+    { id: 'rhythm', name: 'Rhythm Guitar (TART V8)' },
+  ],
+  sections: [
+    { name: 'intro', number: 1, time: 0.0 },
+    { name: 'solo', number: 1, time: 48.0 },
+  ],
+  levels: [
+    { level: 1, name: 'Root Anchor', note_count: 1, notes: [] },
+    { level: 5, name: 'Full Mastery', note_count: 2, notes: [] },
+  ],
+  stems: [
+    { id: 'guitar', file: 'stems/guitar.ogg', default: true },
+    { id: 'backing', file: 'stems/backing.ogg', default: false },
+  ],
+  beats: [{ time: 0.5, measure: 1 }],
+  anchors: [{ time: 48.0, fret: 5, width: 4 }],
+  notes: [
+    {
+      id: 'n-0000',
+      t: 48.1,
+      d: 0.25,
+      string: 3,
+      fret: 7,
+      midi: 62,
+      noteName: 'D4',
+      layer: 'lead_foreground',
+      techniques: [],
+      valid_positions: [
+        [2, 12],
+        [3, 7],
+        [4, 3],
+      ],
+    },
+    {
+      id: 'n-0001',
+      t: 49.0,
+      d: 0.25,
+      string: 4,
+      fret: 8,
+      midi: 67,
+      noteName: 'G4',
+      layer: 'lead_foreground',
+      techniques: [],
+      valid_positions: [
+        [3, 12],
+        [4, 8],
+        [5, 3],
+      ],
+    },
+  ],
+};
+
+describe('ChartStudio', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      setTransform: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      roundRect: vi.fn(),
+      fillText: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      setLineDash: vi.fn(),
+    }));
+  });
+
+  it('loads available charts and exports a validated .feedpak on click', async () => {
+    const fetchMock = vi.fn(async (url) => {
+      const target = String(url);
+      if (target.endsWith('/api/studio/charts')) {
+        return { ok: true, json: async () => MOCK_CHART_LIST };
+      }
+      if (target.endsWith('/api/studio/charts/thinkin-bout-you-abc123')) {
+        return { ok: true, json: async () => MOCK_CHART_DATA };
+      }
+      if (target.includes('?arrangement_id=')) {
+        const arrangement_id = new URL(target).searchParams.get('arrangement_id');
+        return { ok: true, json: async () => ({ ...MOCK_CHART_DATA, arrangement_id }) };
+      }
+      if (target.endsWith('/edit')) {
+        return { ok: true, json: async () => ({ notes: MOCK_CHART_DATA.notes.slice(1) }) };
+      }
+      if (target.includes('/stems/')) {
+        return { ok: false, status: 404 };
+      }
+      if (target.endsWith('/qa-plan')) {
+        return {
+          ok: true,
+          json: async () => ({
+            qa_mode: 'frontier',
+            muddy_wound_count: 1,
+            large_jump_count: 2,
+            technique_tag_count: 3,
+            grip_flag_count: 1,
+            grip_flags: [{ time: 9.3925, span: 12, carried_count: 1, duplicate_strings: false, compact_assignments: 0 }],
+          }),
+        };
+      }
+      if (target.endsWith('/export')) {
+        return {
+          ok: true,
+          json: async () => ({
+            chart_id: 'thinkin-studio-999',
+            filename: 'Justice Der - Thinkin Bout You (Studio).feedpak',
+            validated: true,
+            note_count: 2,
+            bytes: 150000,
+            synced_feedback_path: 'C:/feedback/lib/out.feedpak',
+            musicxml: '<score-partwise version="4.0"></score-partwise>',
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<ChartStudio apiBase="http://localhost:8000" authHeaders={() => ({})} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('interactive-tab-canvas')).toBeTruthy();
+    });
+
+    expect(screen.getByText(/Interactive Collaborative Chart Studio/i)).toBeTruthy();
+
+    const qaSelect = screen.getByLabelText(/Stage 8-9 QA backend/i);
+    fireEvent.change(qaSelect, { target: { value: 'frontier' } });
+    fireEvent.click(screen.getByRole('button', { name: /Audit QA Plan/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/QA Plan \(frontier\)/i)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('1 grip flag'));
+    expect(screen.getByText(/12-fret span · 1 already ringing/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '9.393 s' }));
+    expect(document.querySelector('audio').currentTime).toBe(9.3925);
+
+    const exportBtn = screen.getByRole('button', { name: /Validate & Export \.feedpak/i });
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Validated & exported/i)).toBeTruthy();
+      expect(screen.getByText(/Download/i)).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: /Naturalize Chords · Whole arrangement/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /intro 1 \(0s\)/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Naturalize Chords · Region/i }));
+    await screen.findByText(/Local draft/);
+    expect(screen.queryByText(/Download/i)).toBeNull();
+    expect(screen.queryByLabelText('Dynamic difficulty level')).toBeNull();
+    const arrangement = screen.getByLabelText('Arrangement');
+    fireEvent.change(arrangement, { target: { value: 'rhythm' } });
+    await screen.findByLabelText('Dynamic difficulty level');
+    expect(screen.queryByText(/Local draft/)).toBeNull();
+    fireEvent.change(arrangement, { target: { value: 'lead' } });
+    await screen.findByText(/Local draft/);
+    fireEvent.click(screen.getByRole('button', { name: /Undo/i }));
+    expect(screen.getByLabelText('Dynamic difficulty level')).toBeTruthy();
+    expect(screen.queryByText(/Download/i)).toBeNull();
+  });
+});

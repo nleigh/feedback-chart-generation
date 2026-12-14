@@ -1,0 +1,11 @@
+target: stage1
+architecture: hft_transformer
+precision: bf16
+batch_size: 2
+grad_accum: 4
+epochs: 16
+lr: 0.000020
+gradient_checkpointing: true
+chunk_microbatch: 4
+tone_conditioning: true
+tone_dim: 128

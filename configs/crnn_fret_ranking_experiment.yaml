@@ -1,0 +1,25 @@
+dataset:
+  h5_path: data/reviews/2026-09-07-fresh-training/run-1/corpus.h5
+  evaluation_manifest: data/reviews/2026-09-07-fresh-training/run-1/manifest.json
+  sequence_length: 200
+  stride: 100
+  seed: 42
+training:
+  epochs: 50
+  batch_size: 16
+  workers: 0
+  learning_rate: 0.0001
+  positive_weight: 10.0
+  auxiliary_role: note_start
+  auxiliary_positive_weight: 43.0
+  fret_ranking_weight: 0.2
+  onset_loss_weight: 1.0
+  fret_loss_weight: 1.0
+  precision: 32-true
+  compile_model: false
+  freeze_cnn: false
+  save_top_k: 3
+  early_stopping_patience: 10
+  checkpoint_dir: data/reviews/fret-ranking-experiment/checkpoints
+  manifest_path: data/reviews/fret-ranking-experiment/run_manifest.json
+  live_metrics_path: data/reviews/fret-ranking-experiment/metrics.json

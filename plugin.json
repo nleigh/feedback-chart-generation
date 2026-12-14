@@ -1,0 +1,12 @@
+{
+  "id": "feedback-chart-generator",
+  "name": "FeedBack Chart Generation Pipeline",
+  "version": "0.1.0",
+  "author": "FeedBack Community",
+  "description": "Async pipeline for transcribing local audio files to FeedPak v2 and MusicXML charts.",
+  "artifact_extension": ".feedpak",
+  "manifest_version": "2.0",
+  "entrypoint": "src.api.server:app",
+  "port": 8000,
+  "has_ui": true
+}

@@ -1,0 +1,6 @@
+audio-separator==0.48.0
+numpy>=2,<2.3
+torch==2.9.1
+torchaudio==2.9.1
+torchvision==0.24.1
+onnxruntime==1.24.4
