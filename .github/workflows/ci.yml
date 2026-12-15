@@ -107,9 +107,9 @@ jobs:
         working-directory: gui
         run: npm ci
 
-      - name: Audit production dependencies
+      - name: Audit runtime and development dependencies
         working-directory: gui
-        run: npm audit --omit=dev
+        run: npm audit
 
       - name: Lint, test, and build
         working-directory: gui

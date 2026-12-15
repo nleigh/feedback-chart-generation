@@ -23,11 +23,6 @@ directory.
 ## Edit and export in Studio on a CPU
 
 Install Node.js and npm from the [setup guide](getting-started.md#downloads).
-On Windows use the first setup command. On Linux use the second.
-
-```powershell
-uv sync --locked --python 3.11.15 --extra runtime --no-install-package tensorflow-io-gcs-filesystem
-```
 
 ```bash
 uv sync --locked --python 3.11.15 --extra runtime
@@ -48,11 +43,6 @@ runtime profile. Audio upload and transcription use the ML profile.
 ## Transcribe the demo WAV with a public checkpoint
 
 Install FFmpeg and FFprobe from the [setup guide](getting-started.md#downloads).
-On Windows use the first command below. On Linux use the second.
-
-```powershell
-uv sync --locked --python 3.11.15 --extra ml --no-install-package tensorflow-io-gcs-filesystem
-```
 
 ```bash
 uv sync --locked --python 3.11.15 --extra ml

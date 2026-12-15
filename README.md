@@ -58,7 +58,7 @@ flowchart LR
 
 ## Hardware and model profiles
 
-Run commands from a repository checkout with Python 3.11 and `uv`. Install FFmpeg and FFprobe for audio workflows, and Node.js with npm for Studio. CUDA charting uses the locked CUDA 12.8 wheels. The setup guide lists the downloads and the exact native Windows command for the ML and test environment. [Downloads and Windows setup](docs/getting-started.md#downloads)
+Run commands from a repository checkout with Python 3.11 and `uv`. Install FFmpeg and FFprobe for audio workflows, and Node.js with npm for Studio. CUDA charting uses the locked CUDA 13.0 wheels. The setup guide lists the downloads and the exact native Windows command for the ML and test environment. [Downloads and Windows setup](docs/getting-started.md#downloads)
 
 | Hardware | Install | Checkpoint profile and starting point |
 | --- | --- | --- |
@@ -179,3 +179,30 @@ training annotations from your own verified FeedBack charts. [GuitarSet walkthro
 - [Architecture](docs/architecture.md) and [packaging formats](docs/packaging-and-formats.md)
 - [Deployment and configuration](docs/getting-started.md)
 - [Contributing](CONTRIBUTING.md) and [testing](docs/testing.md)
+
+## ML dependency compatibility
+
+Use Python 3.11.15 and run `uv sync --locked --extra ml` from this checkout.
+The scientific stack supports Python 3.11 and 3.12. Use a driver compatible
+with CUDA 13.0 for the locked GPU wheels. For CPU tests, run
+`python scripts/setup_dev.py --full` in a separate checkout.
+
+The ML extra builds Spotify Basic Pitch 0.4.0 locally for ONNX inference.
+The build downloads the [upstream wheel](https://pypi.org/project/basic-pitch/0.4.0/),
+checks SHA-256, and retains the inference modules, ONNX graph, Apache 2.0
+license and NOTICE. It uses resampy 0.4.3 or newer. This avoids the upstream
+TensorFlow and Keras pins. The first install needs network access.
+The local variant is available through the checkout's uv sources only.
+
+Audio Separator 0.49.1 requires the ONNX weekly distribution. The lock and
+CPU test list select the same build. Installing stable ONNX alongside it
+would place two distributions in the same Python namespace. Run
+`uv pip check` after changing the CPU environment and run
+`uv lock --upgrade --dry-run` to check upgrades across the optional extras.
+
+The optional vLLM launcher runs a separate Linux environment using
+`uvx --python 3.11 --from vllm==0.35.0 vllm serve` on loopback. Allow
+space for the initial download or configure an existing endpoint with
+`VLLM_API_BASE`. The Gemma extra uses Transformers and PEFT. Install
+Unsloth or Torch-TensorRT in dedicated environments if needed, as their
+release-specific dataset and CUDA constraints can conflict with charting.

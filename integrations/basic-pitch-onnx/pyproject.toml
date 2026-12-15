@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "basic-pitch"
+version = "0.4.0+onnx.1"
+requires-python = ">=3.11"
+description = "Local ONNX-only inference build of Spotify Basic Pitch"
+license = "Apache-2.0"
+dependencies = [
+    "librosa>=0.8", "mir-eval>=0.6", "numpy>=1.18", "onnxruntime>=1.18",
+    "pretty-midi>=0.2.11", "resampy>=0.4.3", "scikit-learn", "scipy>=1.4.1",
+    "typing-extensions",
+]
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.hooks.custom]
