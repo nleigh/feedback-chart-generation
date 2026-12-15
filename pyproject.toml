@@ -109,13 +109,13 @@ dev = [
     "pytest-cov>=7,<8",
     "pytest-xdist>=3.8.0",
     "ruff==0.4.4",
-    "pre-commit==3.7.1",
+    "pre-commit==4.7.0",
     "mypy>=1.15",
     "hypothesis>=6.130",
 ]
 
 [tool.uv]
-constraint-dependencies = ["fsspec>=2026.6.0"]
+constraint-dependencies = ["fsspec>=2026.6.0", "numba==0.61.2", "llvmlite==0.44.0"]
 
 [[tool.uv.index]]
 name = "pytorch"

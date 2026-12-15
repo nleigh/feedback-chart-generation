@@ -4,7 +4,7 @@
 
 - Install **uv** for Python and package management. On Windows, run `winget install --id astral-sh.uv --exact`, then reopen PowerShell. [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
 - Install **FFmpeg** for audio workflows. On Windows, download a build linked by FFmpeg, extract it, and add its `bin` directory to `PATH`. Check that both `ffmpeg -version` and `ffprobe -version` work. [FFmpeg downloads](https://ffmpeg.org/download.html)
-- Install **Node.js with npm** to build Chart Studio. Use Node.js 24 LTS or a maintained Node.js 22 release at or above 22.13. [Node.js downloads](https://nodejs.org/en/download)
+- Install **Node.js with npm** to build Chart Studio. Use Node.js 24.15+ LTS or 22.22.2+ on the Node.js 22 line. [Node.js downloads](https://nodejs.org/en/download)
 - Install a **CUDA 13.0-compatible NVIDIA driver** for CUDA inference. Check it with `nvidia-smi`. uv downloads the project's CUDA PyTorch wheels with the ML extra. [NVIDIA driver downloads](https://www.nvidia.com/en-us/drivers/)
 
 `pyproject.toml` declares the project and its extras using standard Python metadata and setuptools. `uv.lock` pins the resolved environment and CUDA package source. The repository uses uv and has no `poetry.lock` or Poetry-specific setup. `requirements.txt` and `requirements-ml.txt` are convenience entry points for pip that select the `runtime` and `ml` extras.
