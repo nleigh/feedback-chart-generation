@@ -9,7 +9,7 @@ from itertools import combinations, groupby, product
 import statistics
 from typing import Any, Literal
 
-from src.models.tuning import STANDARD_OPEN_MIDI
+from src.models.tuning import STANDARD_OPEN_MIDI, base_open_midi
 from src.formatting.chart_serializer import midi_to_note_name
 from src.formatting.chord_shapes import (
     MOVABLE_FINGERINGS,
@@ -76,9 +76,7 @@ def _span(notes: list[dict[str, Any]]) -> int:
 
 def _opened(arrangement: dict[str, Any]) -> tuple[int, ...]:
     tuning = arrangement.get("tuning", [0] * 6)
-    if len(tuning) not in (4, 6):
-        raise ValueError("Expected four or six tuning offsets")
-    base = (28, 33, 38, 43) if len(tuning) == 4 else STANDARD_OPEN_MIDI
+    base = base_open_midi(len(tuning))
     return tuple(
         p + int(shift) + int(arrangement.get("capo", 0))
         for p, shift in zip(base, tuning, strict=True)

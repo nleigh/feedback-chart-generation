@@ -49,7 +49,7 @@ from src.training.runner import (  # noqa: E402
 from src.training.runner import (  # noqa: E402
     save_checkpoint_atomic as _torch_save_atomic,
 )
-from src.training.runner import seed_training  # noqa: E402
+from src.training.runner import seed_training, training_checkpoints  # noqa: E402
 from src.training.runner import (  # noqa: E402
     write_json_atomic as _write_json_atomic,
 )
@@ -798,9 +798,10 @@ def train_muscriptor_lora(
     seed_training(seed, tf32=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    state_path, best_adapter_path = training_checkpoints(
+        "muscriptor-lora", out_dir, resume=resume
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    state_path = out_dir / "last_lora_state.pt"
-    best_adapter_path = out_dir / "best_lora_adapter.pt"
     summary_path = out_dir / "muscriptor_lora_summary.json"
 
     manifest = json.loads(
@@ -942,7 +943,7 @@ def train_muscriptor_lora(
         history: list[dict[str, Any]] = []
         train_finished = False
 
-        if resume and state_path.is_file():
+        if resume:
             st = torch.load(str(state_path), map_location="cpu", weights_only=False)
             _load_lora_state_dict(lm, st["lora_state"])
             optimizer.load_state_dict(st["optimizer"])

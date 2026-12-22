@@ -106,6 +106,12 @@ uv run --no-sync feedback-chart-generation prepare-corpus scratch/local-adapter/
 Run the plan first to check corpus hashes, precision, batch size and output paths.
 Fitting uses the train split and calibration uses the validation split.
 
+To resume a Stage 1, AudioFret or MuScriptor LoRA run, repeat its command with
+`--resume` and the original output directory. Keep the training receipt, latest
+state and best checkpoint together. A missing or empty checkpoint stops the run
+before the CLI rewrites the receipt. For a fresh run, choose a new output directory
+and omit `--resume`.
+
 ```powershell
 uv run --no-sync feedback-chart-generation train stage1 --corpus scratch/open-corpus --config configs/training/stage1_kong.yaml --vram-tier 16gb --dry-run
 uv run --no-sync feedback-chart-generation train stage1 --corpus scratch/open-corpus --config stage1_kong --vram-tier 16gb --pretrained scratch/checkpoints/kong.pth --out runs/training/kong

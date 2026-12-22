@@ -100,6 +100,30 @@ class TrainingConfig(BaseModel):
         return batch, self.batch_size // batch * self.grad_accum
 
 
+_CHECKPOINT_PAIRS = {
+    "stage1": ("last_stage1_state.pth", "best_stage1.pth"),
+    "audiofret": ("last_audiofret_state.pt", "best_audiofret.pt"),
+    "muscriptor-lora": ("last_lora_state.pt", "best_lora_adapter.pt"),
+}
+
+
+def training_checkpoints(
+    target: str, out_dir: Path, *, resume: bool
+) -> tuple[Path, Path]:
+    """Return state and best paths, requiring both before resuming training."""
+    if target not in _CHECKPOINT_PAIRS:
+        raise ValueError(f"{target} does not support --resume")
+    state, best = _CHECKPOINT_PAIRS[target]
+    paths = out_dir / state, out_dir / best
+    if resume:
+        missing = [p.name for p in paths if not p.is_file() or p.stat().st_size == 0]
+        if missing:
+            raise ValueError(
+                f"Cannot resume {target} in {out_dir}. Missing or empty checkpoints: {', '.join(missing)}"
+            )
+    return paths
+
+
 def seed_training(seed: int, *, tf32: bool = False, cudnn_tf32: bool = False) -> None:
     """Seed all RNGs and opt into the trainer's CUDA TF32 policy."""
     import numpy as np

@@ -51,7 +51,7 @@ from src.training.runner import (  # noqa: E402
 from src.training.runner import (  # noqa: E402
     save_checkpoint_atomic as _torch_save_atomic,
 )
-from src.training.runner import seed_training  # noqa: E402
+from src.training.runner import seed_training, training_checkpoints  # noqa: E402
 from src.training.runner import (  # noqa: E402
     write_json_atomic as _write_json_atomic,
 )
@@ -1461,10 +1461,11 @@ def train_stage1(
         else (0.14, 0.16, 0.18, 0.22, 0.26)
     )
 
+    state_ckpt_path, best_ckpt_path = training_checkpoints(
+        "stage1", out_dir, resume=resume
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    best_ckpt_path = out_dir / "best_stage1.pth"
     wise_ckpt_path = out_dir / "best_stage1_wise.pth"
-    state_ckpt_path = out_dir / "last_stage1_state.pth"
     summary_path = out_dir / "stage1_training_summary.json"
 
     if tone_conditioning and norm_arch != "hft_transformer":
@@ -1607,7 +1608,7 @@ def train_stage1(
         best_step = 0
         start_epoch = 1
         train_finished = False
-        if resume and state_ckpt_path.is_file():
+        if resume:
             st = torch.load(
                 str(state_ckpt_path), map_location="cpu", weights_only=False
             )

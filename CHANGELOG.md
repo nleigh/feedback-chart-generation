@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Share bass and guitar tuning calculations and reject invalid string indices before Studio export.
+- Require matching state and best checkpoint files when resuming Stage 1, AudioFret or MuScriptor LoRA training.
+
 - Preserve bass tunings and GP5 chord techniques, check decoded upload duration, and defer library copies until requested reviews clear the package.
 - Protect training window boundaries, seed waveform augmentation and save technique checkpoints atomically.
 

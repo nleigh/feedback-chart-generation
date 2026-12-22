@@ -15,6 +15,7 @@ from src.training.corpus_schema import CorpusAnnotations, CorpusManifest, sha256
 from src.training.runner import (
     ManagedTrainingSession,
     TrainingConfig,
+    training_checkpoints,
     write_json_atomic,
 )
 
@@ -305,8 +306,8 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError(
                 f"Training requires train and val songs and inputs {missing}"
             )
-        if args.resume and cfg.target not in {"stage1", "audiofret", "muscriptor-lora"}:
-            raise ValueError(f"{cfg.target} does not support --resume")
+        if args.resume:
+            training_checkpoints(cfg.target, args.out, resume=True)
         fit_dir = args.out / "training_inputs"
         fit_manifest = fit_dir / "corpus_manifest.json"
         fitting_rows = [
