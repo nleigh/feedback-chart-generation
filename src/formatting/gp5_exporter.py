@@ -7,6 +7,7 @@ import importlib
 import math
 import re
 import unicodedata
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,35 @@ def cp1252_safe(text: str) -> str:
             )
             out.append(norm or "?")
     return "".join(out)
+
+
+def _read_gp5_events(track: Any) -> list[tuple[int, int, int, int]]:
+    """Reconstruct each string's attack, end and pitch from parsed GP5 beats."""
+    gp = importlib.import_module("guitarpro.models")
+    events: list[tuple[int, int, int, int]] = []
+    previous: dict[int, int] = {}
+    cursor = 0
+    for measure in track.measures:
+        for beat in measure.voices[0].beats:
+            if beat.status == gp.BeatStatus.empty:
+                continue
+            end = cursor + beat.duration.time
+            for note in beat.notes:
+                string = note.string
+                pitch = track.strings[string - 1].value + note.value
+                if note.type == gp.NoteType.tie:
+                    if string not in previous:
+                        raise ValueError("Orphan GP5 tie")
+                    index = previous[string]
+                    _, start, release, prior_pitch = events[index]
+                    if release != cursor or prior_pitch != pitch:
+                        raise ValueError("Broken GP5 tie")
+                    events[index] = (string, start, end, pitch)
+                elif note.type == gp.NoteType.normal:
+                    previous[string] = len(events)
+                    events.append((string, cursor, end, pitch))
+            cursor = end
+    return sorted(events)
 
 
 def export_gp5(
@@ -151,6 +181,7 @@ def export_gp5(
         return 1, 32, False
 
     song.tracks.clear()
+    expected: list[list[tuple[int, int, int, int]]] = []
     for arr_idx, arr in enumerate(arrangements):
         role = str(arr.get("role", "lead")).strip().lower()
         is_bass = role == "bass"
@@ -187,6 +218,15 @@ def export_gp5(
             attacks.setdefault(slot, {})[string] = release, n
             last_attack[string] = slot
         starts = sorted(attacks)
+        events = []
+        following: dict[int, int] = {}
+        for slot in reversed(starts):
+            for string, (release, note) in attacks[slot].items():
+                end = min(release, following.get(string, offsets[-1]))
+                following[string] = slot
+                pitch = open_midi[n_strings - string] + max(0, min(24, note_fret(note)))
+                events.append((string, slot * 120, end * 120, pitch))
+        expected.append(sorted(events))
         active: dict[int, tuple[int, dict[str, Any]]] = {}
         for m_idx, end in enumerate(offsets[1:]):
             voice = track.measures[m_idx].voices[0]
@@ -225,8 +265,18 @@ def export_gp5(
 
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    guitarpro.write(song, str(dest))
-    verified = guitarpro.parse(str(dest))
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        candidate = Path(tmp) / dest.name
+        guitarpro.write(song, str(candidate))
+        verified = guitarpro.parse(str(candidate))
+        for index, (track, reference) in enumerate(
+            zip(verified.tracks, expected, strict=True), 1
+        ):
+            if _read_gp5_events(track) != reference:
+                raise ValueError(
+                    f"GP5 track {index} changed attacks, tuning or tied releases"
+                )
+        candidate.replace(dest)
     total_notes = sum(
         sum(note.type == gp.NoteType.normal for note in b.notes)
         for tr in verified.tracks

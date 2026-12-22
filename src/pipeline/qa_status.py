@@ -56,11 +56,13 @@ def bind_local_review(
     """Record requested work separately from observed votes and release approval."""
     import hashlib
 
-    if status["mode"] not in ("local", "both"):
+    if status["mode"] == "none":
         return
     if package is not None and package.is_file():
         with package.open("rb") as stream:
             status["feedpak_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if status["mode"] == "frontier":
+        return
     passes: dict[str, dict[str, Any]] = {}
     if vision:
         sheets = [r for r in audit if "window" in r]

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 from zipfile import ZipFile
 
 import yaml
 
-from src.models.chart import CanonicalNote, STANDARD_E_TUNING
+from src.models.chart import CanonicalChordTemplate, CanonicalNote, STANDARD_E_TUNING
 from src.models.chord_events import flatten_chord_notes
 from src.models.feedpak_manifest import FeedPakManifest
 from src.models.playability import validate_string_intervals
@@ -22,7 +22,7 @@ MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_COVER_BYTES = 16 * 1024 * 1024
 MAX_COVER_DIMENSION = 8192
-MAX_DURATION = 3600.0
+MAX_DURATION = 2 * 60 * 60.0
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -52,13 +52,19 @@ def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
 
 
-def _document(archive: ZipFile, name: str) -> dict[str, Any]:
+def _document_bytes(archive: ZipFile, name: str) -> bytes:
     if archive.getinfo(name).file_size > MAX_DOCUMENT_BYTES:
         raise ValueError(f"Document exceeds size limit: {name}")
     with archive.open(name) as stream:
         data = stream.read(MAX_DOCUMENT_BYTES + 1)
     if len(data) > MAX_DOCUMENT_BYTES:
         raise ValueError(f"Document exceeds size limit: {name}")
+    return data
+
+
+def read_archive_document(archive: ZipFile, name: str) -> dict[str, Any]:
+    """Read a bounded YAML or JSON object, rejecting ambiguous keys."""
+    data = _document_bytes(archive, name)
     if name.endswith(".yaml"):
         depth = 0
         for event in yaml.parse(data):
@@ -80,19 +86,68 @@ def _document(archive: ZipFile, name: str) -> dict[str, Any]:
     return result
 
 
-def _json_list_document(archive: ZipFile, name: str) -> list[Any]:
-    if archive.getinfo(name).file_size > MAX_DOCUMENT_BYTES:
-        raise ValueError(f"Document exceeds size limit: {name}")
-    with archive.open(name) as stream:
-        data = stream.read(MAX_DOCUMENT_BYTES + 1)
-    if len(data) > MAX_DOCUMENT_BYTES:
-        raise ValueError(f"Document exceeds size limit: {name}")
+def read_archive_json_list(archive: ZipFile, name: str) -> list[Any]:
+    """Read a bounded JSON array, rejecting ambiguous object keys."""
+    data = _document_bytes(archive, name)
     result = json.loads(
         data, object_pairs_hook=_pairs, parse_constant=_reject_nonfinite
     )
     if not isinstance(result, list):
         raise ValueError(f"Document must be a list: {name}")
     return result
+
+
+def read_feedpak_notes(
+    path: str | Path | ZipFile,
+    arrangement: str | None = "lead",
+    *,
+    validate: bool = True,
+) -> list[dict[str, Any]]:
+    """Return expanded guitar events by manifest ID on the original song clock.
+
+    Pass None for the primary lead in a job report. Prefer the lead ID, then
+    guitar, then the first declared lead. Return no events for a non-lead package.
+    Pass an open archive to read additional members from the same snapshot.
+    Skip full validation only when the caller has already verified the archive.
+    Document limits and chord checks apply in both modes.
+    """
+    if not isinstance(path, ZipFile):
+        with ZipFile(path) as archive:
+            return read_feedpak_notes(archive, arrangement, validate=validate)
+    if validate:
+        validate_package(path)
+    manifest = read_archive_document(
+        path, "manifest.yaml" if "manifest.yaml" in path.namelist() else "manifest.json"
+    )
+    entries = [
+        entry
+        for entry in manifest.get("arrangements", [])
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    ]
+    primary = arrangement is None
+    if arrangement is None:
+        leads = [
+            entry
+            for entry in entries
+            if entry.get("type", "lead") in ("lead", "guitar")
+        ]
+        if not leads:
+            return []
+        ids = [entry["id"].casefold() for entry in leads]
+        arrangement = next((name for name in ("lead", "guitar") if name in ids), ids[0])
+    matches = [
+        entry for entry in entries if entry["id"].casefold() == arrangement.casefold()
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Missing or ambiguous arrangement ID: {arrangement}")
+    entry = matches[0]
+    allowed_types = ("lead", "guitar") if primary else ("lead", "rhythm", "bass")
+    if entry.get("type", "lead") not in allowed_types:
+        raise ValueError(f"Expected a guitar arrangement: {arrangement}")
+    chart = read_archive_document(path, _path(entry.get("file")))
+    if not isinstance(chart.get("notes"), list):
+        raise ValueError("Arrangement requires an event list")
+    return flatten_chord_notes(chart)
 
 
 def _path(name: Any) -> str:
@@ -118,10 +173,111 @@ def _number(value: Any, label: str, maximum: float = MAX_DURATION) -> float:
     return number
 
 
+def _integer_alias(
+    item: dict[str, Any], first: str, second: str, label: str
+) -> int | None:
+    """Reject coercion and contradictory aliases before schema conversion."""
+    primary = item.get(first)
+    alternate = item.get(second)
+    for value in (primary, alternate):
+        if isinstance(value, bool):
+            raise ValueError(f"{label} cannot be boolean")
+        if value is not None and not isinstance(value, int):
+            raise ValueError(f"{label} must be an integer")
+    if first in item and second in item and primary != alternate:
+        raise ValueError(f"{first} and {second} disagree")
+    return primary if primary is not None else alternate
+
+
+def _chord_templates(chart: dict[str, Any]) -> dict[int, CanonicalChordTemplate]:
+    """Check canonical template IDs against the compact FeedBack array positions."""
+    resolved: dict[int, CanonicalChordTemplate] | None = None
+    for key in ("chordTemplates", "chord_templates", "templates"):
+        if key not in chart:
+            continue
+        raw = chart[key]
+        if not isinstance(raw, list):
+            raise ValueError("Arrangement chord templates must be a list")
+        current: dict[int, CanonicalChordTemplate] = {}
+        for position, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValueError("Chord template must be an object")
+            cid = _integer_alias(item, "chord_id", "chordId", "Chord template id")
+            if key == "templates" and "chord_id" not in item and "chordId" not in item:
+                cid = position
+            if cid is None or (key == "templates" and cid != position):
+                raise ValueError("Missing or inconsistent chord template id")
+            if cid in current:
+                raise ValueError(f"Duplicate chord template id: {cid}")
+            if "frets" not in item:
+                raise ValueError("Chord template requires six frets")
+            template = CanonicalChordTemplate.model_validate(
+                {**item, "chord_id": cid}, strict=True
+            )
+            if any(not -1 <= f <= 24 for f in template.frets):
+                raise ValueError("Chord template fret outside supported range [-1, 24]")
+            if any(not -1 <= f <= 5 for f in template.fingers):
+                raise ValueError(
+                    "Chord template finger outside supported range [-1, 5]"
+                )
+            current[cid] = template
+        if resolved is not None and current != resolved:
+            raise ValueError(
+                "Arrangement chordTemplates and chord_templates disagree with each other or templates"
+            )
+        resolved = current
+    return resolved or {}
+
+
+def _guitar_events(
+    chart: dict[str, Any],
+    tuning: list[int],
+    capo: int,
+    duration: float,
+    *,
+    inherited: dict[int, CanonicalChordTemplate] | None = None,
+) -> dict[int, CanonicalChordTemplate]:
+    """Validate expanded single notes, chord children and difficulty levels alike."""
+    if inherited is not None and not any(
+        key in chart for key in ("templates", "chord_templates", "chordTemplates")
+    ):
+        templates = inherited
+    else:
+        templates = _chord_templates(chart)
+    events = flatten_chord_notes(chart)
+    for event in events:
+        if "sl" in event or "slide_to_fret" in event:
+            slide = _integer_alias(event, "slide_to_fret", "sl", "Note slide target")
+            if slide is not None and not -1 <= slide <= 24:
+                raise ValueError("Slide target outside supported range")
+        chord_id = (
+            _integer_alias(event, "chord_id", "chordId", "Note chord_id")
+            if "chord_id" in event or "chordId" in event
+            else None
+        )
+        note = CanonicalNote.model_validate(event)
+        if note.t + note.d > duration + 0.001:
+            raise ValueError("Note exceeds song duration")
+        if note.string >= len(tuning):
+            raise ValueError("String outside arrangement tuning")
+        pitch = STANDARD_E_TUNING[note.string] + tuning[note.string] + capo + note.fret
+        if not 0 <= pitch <= 127 or (
+            note.expectedMidi is not None and note.expectedMidi != pitch
+        ):
+            raise ValueError("Note pitch disagrees with tuning/capo/fret")
+        if chord_id is not None:
+            if chord_id not in templates:
+                raise ValueError(f"Note references undefined chord_id: {chord_id}")
+            if templates[chord_id].frets[note.string] != note.fret:
+                raise ValueError("Note disagrees with chord template string/fret")
+    validate_string_intervals(events)
+    return templates
+
+
 def _chart(archive: ZipFile, entry: dict[str, Any], duration: float) -> None:
-    chart = _document(archive, entry["file"])
+    chart = read_archive_document(archive, entry["file"])
     kind = entry.get("type", "lead")
-    if kind not in {"lead", "rhythm", "piano", "vocals"}:
+    if kind not in {"lead", "rhythm", "bass", "piano", "vocals"}:
         raise ValueError(f"Unsupported arrangement type: {kind}")
     for key in ("tuning", "capo"):
         if key in chart and json.dumps(chart[key], allow_nan=False) != json.dumps(
@@ -131,13 +287,13 @@ def _chart(archive: ZipFile, entry: dict[str, Any], duration: float) -> None:
     events = chart.get("lyrics" if kind == "vocals" else "notes")
     if not isinstance(events, list):
         raise ValueError("Arrangement requires an event list")
-    if kind in {"lead", "rhythm"}:
-        events = flatten_chord_notes(chart)
+    if kind in {"lead", "rhythm", "bass"}:
+        string_count = 4 if kind == "bass" else 6
         tuning = entry.get("tuning")
         capo = entry.get("capo")
         if (
             not isinstance(tuning, list)
-            or len(tuning) != 6
+            or len(tuning) != string_count
             or any(
                 (not isinstance(offset, int) or isinstance(offset, bool))
                 or not -24 <= offset <= 24
@@ -146,21 +302,16 @@ def _chart(archive: ZipFile, entry: dict[str, Any], duration: float) -> None:
             or (not isinstance(capo, int) or isinstance(capo, bool))
             or not 0 <= capo <= 24
         ):
+            if kind == "bass":
+                raise ValueError("Bass requires explicit four-string tuning and capo")
             raise ValueError(
                 "Guitar package requires explicit six-string tuning and capo"
             )
-        for event in events:
-            note = CanonicalNote.model_validate(event)
-            if note.t + note.d > duration + 0.001:
-                raise ValueError("Note exceeds song duration")
-            pitch = (
-                STANDARD_E_TUNING[note.string] + tuning[note.string] + capo + note.fret
-            )
-            if not 0 <= pitch <= 127 or (
-                note.expectedMidi is not None and note.expectedMidi != pitch
-            ):
-                raise ValueError("Note pitch disagrees with tuning/capo/fret")
-        validate_string_intervals(events)
+        if kind == "bass":
+            # The player applies bass offsets to E1 A1 D2 G2. Only the shared
+            # event validator uses E2 A2 D3 G3 as its reference.
+            tuning = [offset - 12 for offset in tuning]
+        templates = _guitar_events(chart, tuning, capo, duration)
         raw_levels = chart.get("levels")
         if raw_levels is not None:
             if not isinstance(raw_levels, list):
@@ -170,24 +321,7 @@ def _chart(archive: ZipFile, entry: dict[str, Any], duration: float) -> None:
                     level.get("notes"), list
                 ):
                     raise ValueError("Each DD level must contain a notes list")
-                lvl_events = flatten_chord_notes(level)
-                for event in lvl_events:
-                    note = CanonicalNote.model_validate(event)
-                    if note.t + note.d > duration + 0.001:
-                        raise ValueError("DD level note exceeds song duration")
-                    pitch = (
-                        STANDARD_E_TUNING[note.string]
-                        + tuning[note.string]
-                        + capo
-                        + note.fret
-                    )
-                    if not 0 <= pitch <= 127 or (
-                        note.expectedMidi is not None and note.expectedMidi != pitch
-                    ):
-                        raise ValueError(
-                            "DD level note pitch disagrees with tuning/capo/fret"
-                        )
-                validate_string_intervals(lvl_events)
+                _guitar_events(level, tuning, capo, duration, inherited=templates)
     else:
         for event in events:
             if not isinstance(event, dict):
@@ -268,7 +402,7 @@ def _cover(archive: ZipFile, name: str) -> None:
 def _song_timeline(archive: ZipFile, name: str, duration: float) -> None:
     if not name.endswith(".json"):
         raise ValueError(f"song_timeline must be JSON: {name}")
-    payload = _document(archive, name)
+    payload = read_archive_document(archive, name)
     beats = payload.get("beats")
     sections = payload.get("sections")
     if not isinstance(beats, list) or not isinstance(sections, list):
@@ -318,7 +452,7 @@ def _song_timeline(archive: ZipFile, name: str, duration: float) -> None:
 def _keys(archive: ZipFile, name: str, duration: float) -> None:
     if not name.endswith(".json"):
         raise ValueError(f"keys sidecar must be JSON: {name}")
-    payload = _document(archive, name)
+    payload = read_archive_document(archive, name)
     ver = payload.get("version", 1)
     if isinstance(ver, bool) or not isinstance(ver, int):
         raise ValueError(f"keys version must be an int: {name}")
@@ -339,7 +473,7 @@ def _keys(archive: ZipFile, name: str, duration: float) -> None:
 def _lyrics(archive: ZipFile, name: str, duration: float) -> None:
     if not name.endswith(".json"):
         raise ValueError(f"lyrics sidecar must be JSON: {name}")
-    entries = _json_list_document(archive, name)
+    entries = read_archive_json_list(archive, name)
     for item in entries:
         if not isinstance(item, dict):
             raise ValueError(f"lyrics entry must be an object: {name}")
@@ -351,14 +485,20 @@ def _lyrics(archive: ZipFile, name: str, duration: float) -> None:
             raise ValueError(f"Lyric text must be a string: {name}")
 
 
-def _vocal_pitch(archive: ZipFile, name: str, duration: float) -> None:
+def _vocal_pitch(archive: ZipFile, name: str, duration: float) -> dict[str, Any]:
     if not name.endswith(".json"):
         raise ValueError(f"vocal_pitch sidecar must be JSON: {name}")
-    payload = _document(archive, name)
+    payload = read_archive_document(archive, name)
     ver = payload.get("version", 1)
     if isinstance(ver, bool) or not isinstance(ver, int):
         raise ValueError(f"vocal_pitch version must be an int: {name}")
-    notes = payload.get("notes")
+    _pitch_notes(payload.get("notes"), name, duration)
+    if "voiceNotes" in payload:
+        _pitch_notes(payload["voiceNotes"], name, duration)
+    return payload
+
+
+def _pitch_notes(notes: Any, name: str, duration: float) -> None:
     if not isinstance(notes, list):
         raise ValueError(f"vocal_pitch notes must be a list: {name}")
     for item in notes:
@@ -376,7 +516,7 @@ def _vocal_pitch(archive: ZipFile, name: str, duration: float) -> None:
 def _drum_tab(archive: ZipFile, name: str, duration: float) -> None:
     if not name.endswith(".json"):
         raise ValueError(f"drum_tab sidecar must be JSON: {name}")
-    payload = _document(archive, name)
+    payload = read_archive_document(archive, name)
     ver = payload.get("version", 1)
     if isinstance(ver, bool) or not isinstance(ver, int):
         raise ValueError(f"drum_tab version must be an int: {name}")
@@ -397,7 +537,7 @@ def _drum_tab(archive: ZipFile, name: str, duration: float) -> None:
 def _notation(archive: ZipFile, name: str, duration: float) -> None:
     if not name.endswith(".json"):
         raise ValueError(f"notation sidecar must be JSON: {name}")
-    payload = _document(archive, name)
+    payload = read_archive_document(archive, name)
     ver = payload.get("version", 1)
     if isinstance(ver, bool) or not isinstance(ver, int):
         raise ValueError(f"notation version must be an int: {name}")
@@ -484,12 +624,14 @@ def validate_package(archive: ZipFile) -> None:
     manifests = [name for name in ("manifest.yaml", "manifest.json") if name in names]
     if not manifests:
         raise ValueError("Missing manifest file")
-    manifest = _document(archive, manifests[0])
+    manifest = read_archive_document(archive, manifests[0])
     canonical_manifest = json.dumps(manifest, sort_keys=True, allow_nan=False)
     if (
         len(manifests) == 2
         and json.dumps(
-            _document(archive, manifests[1]), sort_keys=True, allow_nan=False
+            read_archive_document(archive, manifests[1]),
+            sort_keys=True,
+            allow_nan=False,
         )
         != canonical_manifest
     ):

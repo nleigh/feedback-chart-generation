@@ -6,7 +6,9 @@ from dataclasses import dataclass
 import math
 from typing import Sequence
 
-STANDARD_TUNING: list[int] = [40, 45, 50, 55, 59, 64]
+from src.models.tuning import STANDARD_OPEN_MIDI
+
+STANDARD_TUNING: list[int] = list(STANDARD_OPEN_MIDI)
 _NUT_FRET_UNIT: float = 1.0 - (2.0 ** (-1.0 / 12.0))
 
 
@@ -51,6 +53,8 @@ def compute_hand_span_cost(
     hand_box_limit: int = 4,
     string_crossing_weight: float = 1.0,
     velocity_weight: float = 0.5,
+    *,
+    use_physical_fret_distance: bool = True,
 ) -> float:
     """Compute biomechanical transition penalty between two sequential fingerings.
 
@@ -61,6 +65,7 @@ def compute_hand_span_cost(
         hand_box_limit: Maximum natural hand span in frets (default 4).
         string_crossing_weight: Multiplier for non-adjacent string jumps.
         velocity_weight: Multiplier for fast neck position shifts.
+        use_physical_fret_distance: Use logarithmic directional fret distance.
 
     Returns:
         Biomechanical transition energy cost.
@@ -69,26 +74,36 @@ def compute_hand_span_cost(
         return 0.0
 
     fret_dist = abs(pos1.fret - pos2.fret)
-    phys_dist = directional_physical_fret_distance(pos1.fret, pos2.fret)
     string_dist = abs(pos1.string - pos2.string)
+    crossing_penalty = max(0, string_dist - 1) * 0.5 * string_crossing_weight
+
+    if use_physical_fret_distance:
+        phys_dist = directional_physical_fret_distance(pos1.fret, pos2.fret)
+        span_penalty = 0.0
+        if fret_dist > hand_box_limit:
+            span_penalty = (
+                max(0.0, phys_dist - physical_fret_distance(0.0, float(hand_box_limit)))
+                * 2.5
+            )
+            span_penalty = max(span_penalty, (fret_dist - hand_box_limit) * 1.25)
+        velocity_penalty = 0.0
+        if dt > 0.0:
+            velocity = phys_dist / max(dt, 0.05)
+            if velocity > 16.0:
+                velocity_penalty = (velocity - 16.0) * 0.06 * velocity_weight
+        return phys_dist * 0.45 + span_penalty + crossing_penalty + velocity_penalty
 
     span_penalty = 0.0
     if fret_dist > hand_box_limit:
-        span_penalty = (
-            max(0.0, phys_dist - physical_fret_distance(0.0, float(hand_box_limit)))
-            * 2.5
-        )
-        span_penalty = max(span_penalty, (fret_dist - hand_box_limit) * 1.25)
-
-    crossing_penalty = max(0, string_dist - 1) * 0.5 * string_crossing_weight
+        span_penalty = (fret_dist - hand_box_limit) * 2.5
 
     velocity_penalty = 0.0
     if dt > 0.0:
-        velocity = phys_dist / max(dt, 0.05)
-        if velocity > 16.0:
-            velocity_penalty = (velocity - 16.0) * 0.06 * velocity_weight
+        velocity = fret_dist / max(dt, 0.05)
+        if velocity > 20.0:
+            velocity_penalty = (velocity - 20.0) * 0.05 * velocity_weight
 
-    return phys_dist * 0.45 + span_penalty + crossing_penalty + velocity_penalty
+    return fret_dist * 0.4 + span_penalty + crossing_penalty + velocity_penalty
 
 
 def compute_chord_span_cost(

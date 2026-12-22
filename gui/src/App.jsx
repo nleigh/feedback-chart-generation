@@ -1,3 +1,4 @@
+import { submitSpecialist, recoverSubmission, savedSubmission, forgetSubmission } from './utils/submission';
 import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import './index.css';
 import './App.css';
@@ -265,7 +266,34 @@ function App() {
     return () => controller.abort();
   }, [jobId, status, fetchJobLogs]);
 
+  useEffect(() => {
+    const id = savedSubmission(API_BASE);
+    if (!id) return;
+    const controller = new AbortController();
+    controller.submissionId = id;
+    submission.current = controller;
+    recoverSubmission(API_BASE, authHeaders(), id, controller.signal).then(job => {
+      if (controller.signal.aborted) return;
+      setJobId(job.job_id);
+      setWorkflow(job.workflow || 'specialist');
+      setStatus(({ COMPLETED: 'complete', FAILED: 'error', CANCELLED: 'cancelled' })[job.status] || 'processing');
+      if (job.stage) setCurrentStep(job.stage);
+      if (job.error) setErrorMessage(job.error);
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setStatus('error');
+        setErrorMessage(error.message);
+      }
+    });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (['complete', 'cancelled'].includes(status)) forgetSubmission(API_BASE, submission.current?.submissionId);
+  }, [status]);
+
   const resetState = () => {
+    forgetSubmission(API_BASE, submission.current?.submissionId);
     submission.current?.abort();
     submission.current = null;
     setFile(null);
@@ -326,18 +354,7 @@ function App() {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/api/process`, {
-        method: 'POST',
-        headers: authHeaders(),
-        body: formData,
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        const detail = (await res.json().catch(() => ({}))).detail;
-        throw new Error(detail ? (typeof detail === 'string' ? detail : JSON.stringify(detail)) : 'Upload failed (' + res.status + ')');
-      }
-      const payload = await res.json();
+      const payload = await submitSpecialist(API_BASE,authHeaders(),formData,controller);
       if (controller.signal.aborted) return;
       setJobId(payload.job_id);
       setStatus('processing');

@@ -308,3 +308,12 @@ class TestBeatGridAndNoteNames:
         grid = build_beat_grid(None, bpm=55.0, duration=4.0, beats_per_measure=4)
         step = grid[1]["time"] - grid[0]["time"]
         assert step == pytest.approx(60.0 / 110.0, abs=1e-3)
+
+
+def test_tempo_boundary_avoids_roundoff_subdivision() -> None:
+    """Preserve beats at the exact floor while subdividing slower input."""
+    from src.formatting.chart_serializer import _normalize_beat_times
+
+    for tempo, count in ((69.99, 33), (70, 17), (70.01, 17)):
+        times = [i * 60 / tempo for i in range(17)]
+        assert len(_normalize_beat_times(times)[0]) == count

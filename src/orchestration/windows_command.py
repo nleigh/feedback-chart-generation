@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -13,10 +11,15 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeVar
 
 from src.agents.windows_job import WindowsJobProcess
 from src.orchestration.native_work import await_completion, run_native_work
+
+T = TypeVar("T")
 
 
 class CommandCleanupIncomplete(RuntimeError):
@@ -98,11 +101,13 @@ def run_owned_command(
     timeout_seconds: float = 120.0,
     stdout_path: str | Path | None = None,
     max_stdout_bytes: int = 512 * 1024 * 1024,
-    memory_limit_bytes: int = 2 * 1024**3,
-    active_process_limit: int = 16,
+    memory_limit_bytes: int | None = 2 * 1024**3,
+    active_process_limit: int | None = 16,
     cancelled: threading.Event | None = None,
     job_name: str | None = None,
     staging_parent: Path | None = None,
+    merge_stderr: bool = False,
+    check_progress: Callable[[], None] | None = None,
 ) -> CommandResult:
     """Run a command with bounded capture, timeout, and process tree ownership."""
     require_native_admission()
@@ -137,6 +142,8 @@ def run_owned_command(
             else None,
             "max_stdout_bytes": max_stdout_bytes,
             "stderr_bytes": 65536,
+            "merge_stderr": merge_stderr,
+            "stream_output": check_progress is not None,
         }
         path = root / "command.json"
         path.write_text(json.dumps(config), encoding="utf-8")
@@ -158,6 +165,8 @@ def run_owned_command(
                     raise asyncio.CancelledError
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(list(command), timeout_seconds)
+                if check_progress is not None:
+                    check_progress()
                 time.sleep(0.01)
         finally:
             try:
@@ -186,18 +195,21 @@ def run_owned_command(
 
 async def run_windows_command_async(command: Sequence[str], **kwargs) -> CommandResult:
     """Run a command in an owned Windows job."""
-    return await _run_owned_async(run_windows_command, command, **kwargs)
+    return await run_cancellable_native(run_windows_command, command, **kwargs)
 
 
 async def run_owned_command_async(command: Sequence[str], **kwargs) -> CommandResult:
     """Run a portable owned command and await cleanup on cancellation."""
-    return await _run_owned_async(run_owned_command, command, **kwargs)
+    return await run_cancellable_native(run_owned_command, command, **kwargs)
 
 
-async def _run_owned_async(worker, command: Sequence[str], **kwargs) -> CommandResult:
+async def run_cancellable_native(
+    worker: Callable[..., T], *args: Any, **kwargs: Any
+) -> T:
+    """Signal the worker's cancellation event and wait for owned process cleanup."""
     cancelled = threading.Event()
     work = asyncio.create_task(
-        run_native_work(worker, command, cancelled=cancelled, **kwargs)
+        run_native_work(worker, *args, cancelled=cancelled, **kwargs)
     )
     try:
         return await asyncio.shield(work)

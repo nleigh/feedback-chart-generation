@@ -10,7 +10,10 @@ export function saveDraft(key, draft) {
   if (!key) return;
   try {
     if (!draft) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify({notes: draft.notes, anchors: draft.anchors}));
+    else {
+      const { notes, anchors, pulseChoice, locks, editHistory } = draft;
+      sessionStorage.setItem(key, JSON.stringify({ notes, anchors, pulseChoice, locks, editHistory }));
+    }
   } catch {
     try { sessionStorage.removeItem(key); } catch { return; }
   }
@@ -21,7 +24,16 @@ export function recoverDraft(key, chart) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(key));
     if (!Array.isArray(saved?.notes) || !Array.isArray(saved?.anchors)) return null;
-    return {chart, ...saved, undoStack: [{notes: chart.notes, anchors: chart.anchors}], redoStack: []};
+    if (saved.pulseChoice != null && !Array.isArray(chart.pulse?.choices?.[saved.pulseChoice])) return null;
+    const locks = saved.locks ?? chart.locks ?? [];
+    const editHistory = saved.editHistory ?? [];
+    if (!Array.isArray(locks) || !Array.isArray(editHistory)) return null;
+    if (locks.some(lock => !lock?.id || !lock.kind) || editHistory.some(change => !Array.isArray(change?.events))) return null;
+    return {
+      chart, notes: saved.notes, anchors: saved.anchors, pulseChoice: saved.pulseChoice, locks, editHistory,
+      undoStack: [{ notes: chart.notes, anchors: chart.anchors, locks: chart.locks ?? [], editHistory: [] }],
+      redoStack: [],
+    };
   } catch {
     return null;
   }

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Keep exact 70 BPM grids intact, validate chord references and four-string bass offsets, and preserve GP5 timing.
+- Check long recording coverage, decoder output, resumable parts, report identity and Frontier receipts. Regenerate older part manifests in a fresh work directory.
+- Recover Studio uploads by owner and request ID, drain interrupted reads and closes, and retain draft history.
+- Add a session-first Frontier review skill, optional provider submission and a review receipt command.
+- Add optional bass reattack analysis, grip diagnostics and cross-field checks for training audio shared between splits.
+- Refresh the Python and Studio locks and add a read-only shared-file comparison.
+
+
 All notable changes to the FeedBack Chart Generation Pipeline are documented in this file.
 
 ## [0.1.0] - 2026-12-02

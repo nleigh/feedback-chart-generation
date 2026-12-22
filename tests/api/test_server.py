@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from io import BytesIO
@@ -503,6 +504,46 @@ class TestServer:
         assert Path(response.path) == artifact
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("blocked", ["read", "close"])
+    async def test_repeated_cancellation_drains_upload(
+        self, isolated_server: DummyRunner, blocked: str
+    ) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        spool = BytesIO(b"audio")
+
+        class SlowUpload(UploadFile):
+            async def read(self, size: int = -1) -> bytes:
+                if blocked == "read":
+                    entered.set()
+                    await release.wait()
+                return spool.read(size)
+
+            async def close(self) -> None:
+                if blocked == "close":
+                    entered.set()
+                    await release.wait()
+                spool.close()
+
+        destination = server.STAGING_ROOT / "job" / "song.wav"
+        upload = SlowUpload(filename="song.wav", file=spool)
+        task = asyncio.create_task(server._save_upload(upload, destination))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            for _ in range(3):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                assert not spool.closed
+                assert destination.exists()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert spool.closed
+        assert not destination.exists()
+
+    @pytest.mark.asyncio
     async def test_upload_limit_removes_partial_file(
         self, isolated_server: DummyRunner, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -548,3 +589,31 @@ async def test_readyz_payload_shape() -> None:
     """Keep response fields stable for container probes."""
     payload = await server.readyz(Response())
     assert "checkpoint_ready" in payload
+
+
+async def test_recover_upload_without_duplicate_job(
+    isolated_server: DummyRunner,
+) -> None:
+    """Replays match both the media and the owner of the submission."""
+    key = "f" * 32
+
+    async def send(data: bytes) -> dict[str, str]:
+        return await server.process_file(
+            UploadFile(filename="song.wav", file=BytesIO(data)),
+            "owner-a",
+            submission_id=key,
+        )
+
+    accepted = await send(b"song")
+    replay = await send(b"song")
+    assert accepted["job_id"] == replay["job_id"]
+    assert len(isolated_server.operations) == 1
+    assert (await server.reconnect_submission(key, "owner-a"))["job_id"] == accepted[
+        "job_id"
+    ]
+    with pytest.raises(HTTPException) as changed:
+        await send(b"other")
+    assert changed.value.status_code == 409
+    with pytest.raises(HTTPException) as unknown:
+        await server.reconnect_submission(key, "owner-b")
+    assert unknown.value.status_code == 404

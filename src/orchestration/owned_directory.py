@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import shutil
 import tempfile
+from pathlib import Path
 
 from src.orchestration.windows_command import (
     CommandCleanupIncomplete,
@@ -34,10 +35,12 @@ def cleanup_is_uncertain(error: BaseException) -> bool:
 
 
 @contextmanager
-def owned_directory(*, prefix: str = "owned-pipeline-") -> Iterator[str]:
+def owned_directory(
+    *, prefix: str = "owned-pipeline-", parent: Path | None = None
+) -> Iterator[str]:
     """Delete ordinary temporary work only after native ownership is resolved."""
     require_native_admission()
-    directory = tempfile.mkdtemp(prefix=prefix)
+    directory = tempfile.mkdtemp(prefix=prefix, dir=parent)
     clean = True
     try:
         yield directory

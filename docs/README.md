@@ -18,3 +18,8 @@ Welcome to the **FeedBack Chart Generation Pipeline** documentation.
 - **[Security, Public Scope & Acceptable Use](security-and-rights.md)** — Archive staging containment, API controls, standalone open-source scope, and input rights policy.
 - **[FeedPak Dataset Export Status](feedpak_dataset_export.md)** — Why direct `.feedpak`-to-HDF5 training export is intentionally disabled in favor of verified ground-truth datasets.
 - **[Agent Task Playbooks](tasks/README.md)** — Self-contained session specs for the README/docs overhaul (`Track 01`), modular stage/model plugin registry (`Track 02`), unified open-corpus training CLI (`Track 03`), and Post-TART 2025–2026 research roadmap (`Track 04`).
+
+## Review and maintenance
+
+- [Session and API review](frontier-review.md)
+- [Comparing releases and testing a port](portable-updates.md)

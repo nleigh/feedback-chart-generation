@@ -191,6 +191,53 @@ def finalize_arrangement_notes(
     return result
 
 
+def sanitize_post_fingering_techniques(
+    notes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Strip physically impossible hammer-ons, pull-offs, and degenerate slides.
+
+    Removes ``hammer_on`` on open strings or non-ascending same-string pairs,
+    ``pull_off`` without a higher preceding fret on the same string, and
+    slides whose target equals the note's own fret or is negative.
+    """
+    ordered = sorted(
+        (dict(n) for n in notes),
+        key=lambda n: (note_time(n), note_string(n), note_fret(n)),
+    )
+    prev_fret_by_string: dict[int, int] = {}
+    for note in ordered:
+        string = note_string(note)
+        fret = note_fret(note)
+        prev_fret = prev_fret_by_string.get(string)
+        had_techniques = "techniques" in note
+        techs = list(note.get("techniques") or [])
+
+        if ("hammer_on" in techs or note.get("ho")) and (
+            fret == 0 or prev_fret is None or fret <= prev_fret
+        ):
+            techs = [t for t in techs if t != "hammer_on"]
+            note.pop("ho", None)
+
+        if ("pull_off" in techs or note.get("po")) and (
+            prev_fret is None or fret >= prev_fret
+        ):
+            techs = [t for t in techs if t != "pull_off"]
+            note.pop("po", None)
+
+        raw_slide = note.get("slide_to_fret", note.get("sl"))
+        if raw_slide is not None:
+            slide_target = int(raw_slide)
+            if slide_target < 0 or slide_target == fret:
+                note.pop("slide_to_fret", None)
+                note.pop("sl", None)
+                techs = [t for t in techs if t != "slide"]
+
+        if had_techniques or techs:
+            note["techniques"] = techs
+        prev_fret_by_string[string] = fret
+    return ordered
+
+
 def clip_note_bend(note: dict[str, Any]) -> None:
     """Trim a validated bend to the note's final interval in place."""
     if not note.get("bend_points"):
@@ -331,6 +378,10 @@ def serialize_feedback_arrangement_notes(
             "s": s,
             "f": f,
         }
+        if "sourceMidi" in n:
+            item["sourceMidi"] = n["sourceMidi"]
+        if n.get("sourcePart") or n.get("source_part"):
+            item["sourcePart"] = str(n.get("sourcePart") or n.get("source_part"))
         if include_layer:
             item["layer"] = str(n.get("layer") or "lead_foreground")
         techs = list(n.get("techniques") or [])

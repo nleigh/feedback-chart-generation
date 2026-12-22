@@ -4,7 +4,9 @@ from typing import Any
 
 import torch
 
-DEFAULT_OPEN_STRING_MIDI: tuple[int, ...] = (40, 45, 50, 55, 59, 64)
+from src.models.tuning import STANDARD_OPEN_MIDI
+
+DEFAULT_OPEN_STRING_MIDI: tuple[int, ...] = STANDARD_OPEN_MIDI
 
 
 class FretboardViterbiDecoder:

@@ -8,7 +8,32 @@ from pathlib import Path
 import tempfile
 import time
 
-from src.models.job import JobState, utc_now
+from src.models.job import JobState, JobStatus, utc_now
+
+
+class JobReceiptError(ValueError):
+    """A stored job cannot be safely reused or treated as absent."""
+
+
+def settled(state: JobState) -> bool:
+    """Check the same cleanup and broker holds on archive reads and writes."""
+    return (
+        state.status in {JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED}
+        and not state.cleanup_required
+        and state.stage not in {"broker_unknown", "outcome_unknown", "cleanup_required"}
+    )
+
+
+def _read_receipt(path: Path) -> JobState:
+    if path.is_symlink():
+        raise JobReceiptError("Redirected job receipt")
+    try:
+        state = JobState.model_validate_json(path.read_bytes())
+    except ValueError as exc:
+        raise JobReceiptError("Unreadable job receipt") from exc
+    if path.name != f"{state.job_id}.json":
+        raise JobReceiptError("Job record identity mismatch")
+    return state
 
 
 class JobStore:
@@ -53,16 +78,29 @@ class JobStore:
     def get(self, job_id: str) -> JobState | None:
         """Return a job or ``None`` when it does not exist."""
         path = self._path(job_id)
-        if not path.exists():
-            return None
         for attempt in range(5):
             try:
-                return JobState.model_validate_json(path.read_text(encoding="utf-8"))
+                return _read_receipt(path)
+            except FileNotFoundError:
+                return self.archived(job_id)
             except (PermissionError, OSError):
                 if attempt == 4:
                     raise
                 time.sleep(0.01)
         return None
+
+    def archived(self, job_id: str) -> JobState | None:
+        """Read a settled receipt for reconnects without returning it in live history."""
+        archive = self.root / "archive" / self._path(job_id).name
+        if archive.resolve() != archive:
+            raise JobReceiptError("Redirected job archive")
+        try:
+            state = _read_receipt(archive)
+        except FileNotFoundError:
+            return None
+        if not settled(state):
+            raise JobReceiptError("Invalid archived job receipt")
+        return state
 
     def list(self) -> list[JobState]:
         """Return all persisted jobs ordered newest first."""
@@ -71,9 +109,7 @@ class JobStore:
         for path in self.root.glob("*.json"):
             for attempt in range(5):
                 try:
-                    states.append(
-                        JobState.model_validate_json(path.read_text(encoding="utf-8"))
-                    )
+                    states.append(_read_receipt(path))
                     break
                 except ValueError:
                     unreadable.add(path)
@@ -83,4 +119,6 @@ class JobStore:
                         raise
                     time.sleep(0.01)
         self.unreadable = unreadable
-        return sorted(states, key=lambda state: state.created_at, reverse=True)
+        return sorted(
+            states, key=lambda state: (state.created_at, state.job_id), reverse=True
+        )

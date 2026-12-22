@@ -101,6 +101,7 @@ def main() -> None:
     for options, expected in (
         (["chart", "--help"], "--qa-mode"),
         (["chart-long", "--help"], "--plan-only"),
+        (["review", "--help"], "--session-review"),
     ):
         command_help = subprocess.run(
             [str(command), *options],

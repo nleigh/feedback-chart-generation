@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from src.packaging.validation import validate_package
+from src.packaging.validation import read_feedpak_notes, validate_package
 from src.packaging.zipper import atomic_zip_archive, create_feedpak
 from src.pipeline.health_check import verify_feedpak_archive
 from tests.package_fixtures import package_members
@@ -24,6 +24,103 @@ def _archive(members: dict[str, bytes]) -> io.BytesIO:
 
 
 class TestPackageValidation:
+    @pytest.mark.parametrize("json_manifest", [True, False])
+    def test_notes_follow_manifest_identity_and_expand_chords(
+        self, tmp_path: Path, json_manifest: bool
+    ) -> None:
+        from src.formatting.chord_shapes import with_feedback_chords
+
+        members = package_members()
+        manifest = yaml.safe_load(members.pop("manifest.yaml"))
+        entry = manifest["arrangements"][0]
+        entry.update(id="Alternate", type="rhythm", file="parts/guitar.json")
+        if json_manifest:
+            members["manifest.json"] = json.dumps(manifest).encode()
+        else:
+            members["manifest.yaml"] = yaml.safe_dump(manifest).encode()
+        chart = json.loads(members.pop("arrangements/lead.json"))
+        chart["notes"].append(dict(t=0.1, d=0.3, string=1, fret=5, expectedMidi=50))
+        members[entry["file"]] = json.dumps(with_feedback_chords(chart)).encode()
+        path = tmp_path / "alternate.feedpak"
+        path.write_bytes(_archive(members).getvalue())
+        notes = read_feedpak_notes(path, "alternate")
+        assert [(n["t"], n["string"], n["d"]) for n in notes] == [
+            (0.1, 0, 0.2),
+            (0.1, 1, 0.3),
+        ]
+        with zipfile.ZipFile(path) as archive:
+            with pytest.raises(ValueError, match="arrangement ID"):
+                read_feedpak_notes(archive)
+            assert read_feedpak_notes(archive, "Alternate", validate=False) == notes
+            assert archive.read(entry["file"]) == members[entry["file"]]
+
+    def test_notes_enforce_package_and_document_checks(self) -> None:
+        members = package_members()
+        members["extra"] = b""
+        with zipfile.ZipFile(_archive(members)) as archive:
+            with pytest.raises(ValueError, match="Unreferenced"):
+                read_feedpak_notes(archive)
+        members["arrangements/lead.json"] = b'{"notes":[],"notes":[]}'
+        with zipfile.ZipFile(_archive(members)) as archive:
+            with pytest.raises(ValueError, match="Duplicate"):
+                read_feedpak_notes(archive, validate=False)
+
+    @pytest.mark.parametrize(
+        ("offset", "string", "midi", "valid"),
+        [
+            (0, 0, 31, True),
+            (-2, 0, 29, True),
+            (0, 3, 46, True),
+            (-12, 0, 31, False),
+            (0, 0, 43, False),
+            (0, 4, 50, False),
+        ],
+    )
+    def test_four_string_bass_uses_instrument_offsets(
+        self, offset: int, string: int, midi: int, valid: bool
+    ) -> None:
+        members = package_members()
+        manifest = yaml.safe_load(members["manifest.yaml"])
+        entry = manifest["arrangements"][0]
+        entry.update(id="bass", name="Bass", type="bass", tuning=[offset, 0, 0, 0])
+        members["manifest.yaml"] = yaml.safe_dump(manifest).encode()
+        note = dict(t=0.1, d=0.2, string=string, fret=3, expectedMidi=midi)
+        members[entry["file"]] = json.dumps({"notes": [note]}).encode()
+        with zipfile.ZipFile(_archive(members)) as archive:
+            if valid:
+                assert read_feedpak_notes(archive, "bass") == [note]
+            else:
+                with pytest.raises(ValueError, match="pitch|String"):
+                    validate_package(archive)
+
+    def test_two_hour_limit(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        members = package_members()
+        manifest = yaml.safe_load(members["manifest.yaml"])
+        manifest["duration"] = 7200.0
+        manifest["stems"][0]["file"] = "stems/guitar.flac"
+        del members["stems/guitar.wav"]
+        stream = io.BytesIO()
+        minute = np.zeros(60 * 8000, dtype=np.int16)
+        with sf.SoundFile(stream, "w", 8000, 1, format="FLAC") as audio:
+            for _ in range(120):
+                audio.write(minute)
+        members["stems/guitar.flac"] = stream.getvalue()
+        members["manifest.yaml"] = yaml.safe_dump(manifest).encode()
+        chart = json.loads(members["arrangements/lead.json"])
+        chart["notes"][0].update(t=7199.5, d=0.5)
+        members["arrangements/lead.json"] = json.dumps(chart).encode()
+        with zipfile.ZipFile(_archive(members)) as archive:
+            validate_package(archive)
+
+        manifest["duration"] = 7200.001
+        members["manifest.yaml"] = yaml.safe_dump(manifest).encode()
+        with zipfile.ZipFile(_archive(members)) as archive:
+            with pytest.raises(ValueError, match="Song duration"):
+                validate_package(archive)
+
     @pytest.mark.parametrize(
         "fault", [None, "reference", "pitch", "duration", "duplicate"]
     )

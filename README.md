@@ -163,7 +163,7 @@ uv run --no-sync feedback-chart-generation chart "path/to/song.wav" --title "Son
 | `--corroborator` | `auto`, `muscriptor`, `yourmt3`, `off` |
 | `--qa-mode` | `none`, `local`, `frontier`, `both` |
 
-Provision the selected backend before running it. Frontier QA uses a configured external endpoint. See the [CLI guide](docs/cli-and-studio.md) and [QA model documentation](docs/models-and-qa.md).
+Frontier mode prepares a review packet for the current session by default. Use the [Frontier chart review skill](skills/frontier-chart-review/SKILL.md) to compare the recording with the final tab, then [record the review](docs/frontier-review.md). External submission requires an explicit provider. Provision the selected backend before running it. See the [CLI guide](docs/cli-and-studio.md) and [QA model documentation](docs/models-and-qa.md).
 
 ### Training on open datasets
 
