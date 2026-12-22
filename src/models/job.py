@@ -35,7 +35,7 @@ class JobState(BaseModel):
     source_kind: str
     workflow: Literal["legacy", "specialist"] = "legacy"
     qa_mode: Literal["none", "local", "frontier", "both"] = "none"
-    melody_mode: Literal["adaptive", "instrument", "vocal"] = "instrument"
+    melody_mode: Literal["adaptive", "instrument", "vocal", "spotlight"] = "instrument"
     compact_grips: bool = False
     preset: ChartPreset = "default"
     separator: str | None = None

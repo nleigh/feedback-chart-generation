@@ -48,7 +48,7 @@ Key options when charting via `feedback-chart-generation chart` or `python scrip
 - `--melody-mode adaptive|instrument|vocal`: Controls vocal-to-guitar melody following (`adaptive` preserves loop-build intros, carries confident vocal phrases over stable accompaniment, and yields to active instrumental attacks).
 - `--compact-grips`: Opt-in exact-pitch revoicing to tighten wide fretboard stretches across ringing notes and nearby attacks.
 - `--qa-mode none|local|frontier|both`: Select optional post-transcription QA review (`none` skips LLM/VLM passes).
-- `--sync-feedback`: Copy the validated `.feedpak` directly into a local FeedBack library folder.
+- `--sync-feedback`: Copy the validated package to the local FeedBack library. Frontier and combined reviews defer copying until all requested reviews are complete and the verdict is `playtest`. For session review, add `--sync-feedback` to the `review` command with the original work directory and unchanged package.
 
 ## Long Recordings (> 10 Minutes)
 

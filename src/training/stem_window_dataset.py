@@ -93,6 +93,7 @@ class LazyGuitarStemChunkDataset:
         waveform = read_mono_window(path, offset, self.window_samples)
         frame_count = round((stop - start) * self.frames_per_second) + 1
         mask = np.ones((frame_count, 88), dtype=np.float32)
+        truncated = np.zeros_like(mask, dtype=bool)
         role_notes: list[list[dict[str, Any]]] = []
         for notes, weight in ((rhythm, 0.0), (lead, 1.0)):
             local = []
@@ -106,12 +107,14 @@ class LazyGuitarStemChunkDataset:
                     for point in note.get("bend_points", [])
                     if low <= point["t"] <= high
                 ]
+                carried_in = onset < start
                 local.append(
                     {
                         **note,
                         "start": low - start,
                         "duration": high - low,
                         "bend_points": clipped_bends,
+                        **({"carried_in": True} if carried_in else {}),
                     }
                 )
                 pitch = int(note["pitch"]) - 21
@@ -122,7 +125,14 @@ class LazyGuitarStemChunkDataset:
                         int(np.ceil((high - start) * self.frames_per_second)),
                     )
                     mask[first:last, pitch] = weight
+                    if weight and carried_in:
+                        guard = min(
+                            frame_count,
+                            max(last, int(np.ceil(0.05 * self.frames_per_second))),
+                        )
+                        truncated[first:guard, pitch] = True
             role_notes.append(local)
+        mask[truncated] = 0.0
         return {
             "waveform": waveform if self.augment is None else self.augment(waveform),
             "start_sec": start,

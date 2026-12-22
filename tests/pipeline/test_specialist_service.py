@@ -87,3 +87,43 @@ class TestSpecialistService:
                 progress_callback=AsyncMock(),
             )
         worker.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_decoded_duration_checked_before_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        service,
+        "probe_audio_media",
+        Mock(side_effect=[SimpleNamespace(duration_sec=t) for t in (10, 601)]),
+    )
+    monkeypatch.setattr(service, "find_ffmpeg", lambda: "ffmpeg")
+
+    async def convert(command, **kwargs):
+        Path(command[-1]).write_bytes(b"normalized")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(service, "run_owned_command_async", convert)
+    worker = AsyncMock()
+    monkeypatch.setattr(service, "run_song_worker", worker)
+    with pytest.raises(ValueError, match="10 minutes"):
+        await service.process_specialist_source(
+            "song.wav", "audio", tmp_path, qa_mode="none", progress_callback=AsyncMock()
+        )
+    worker.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_single_file_rejects_long_audio_before_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.pipeline.orchestrator import process_single_audio_file
+
+    monkeypatch.setattr(
+        "src.audio.long_audio_splitter.probe_audio_media",
+        Mock(return_value=SimpleNamespace(duration_sec=601)),
+    )
+    with pytest.raises(ValueError, match="chart-long"):
+        await process_single_audio_file("song.wav", str(tmp_path / "out"))
+    assert not (tmp_path / "out").exists()

@@ -18,6 +18,8 @@ from src.ml.tab_note_utils import (
     note_string,
     note_time,
 )
+from src.models.chord_events import flatten_chord_notes
+from src.models.technique_flags import expanded_techniques
 
 _INVISIBLE_RE = re.compile(
     r"[\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u2064\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
@@ -94,7 +96,7 @@ def export_gp5(
     song.artist = cp1252_safe(artist)
     song.tempo = max(40, min(240, int(round(bpm))))
 
-    notes_all = [n for arr in arrangements for n in arr.get("notes") or []]
+    notes_all = [n for arr in arrangements for n in flatten_chord_notes(arr)]
     ends = [note_time(n) + max(0.001, note_dur(n)) for n in notes_all]
     if not all(map(math.isfinite, ends)):
         raise ValueError("Invalid GP5 note time")
@@ -203,7 +205,7 @@ def export_gp5(
         track.fretCount = 24
         track.measures = [gp.Measure(track, hdr) for hdr in song.measureHeaders]
 
-        notes = sorted(arr.get("notes") or [], key=note_time)
+        notes = sorted(flatten_chord_notes(arr), key=note_time)
         attacks: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
         last_attack: dict[int, int] = {}
         for n in notes:
@@ -253,7 +255,7 @@ def export_gp5(
                         gp.NoteType.normal if string in fresh else gp.NoteType.tie
                     )
                     if string in fresh:
-                        techs = set(n.get("techniques") or [])
+                        techs = set(expanded_techniques(n))
                         gp_note.effect.hammer = bool({"hammer_on", "pull_off"} & techs)
                         gp_note.effect.palmMute = "palm_mute" in techs
                         gp_note.effect.vibrato = "vibrato" in techs
@@ -290,6 +292,5 @@ def export_gp5(
         "tracks": len(verified.tracks),
         "measures": len(verified.measureHeaders),
         "notes": total_notes,
-        "dropped_notes": sum(len(a.get("notes") or []) for a in arrangements)
-        - total_notes,
+        "dropped_notes": len(notes_all) - total_notes,
     }

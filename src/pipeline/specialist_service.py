@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
 
-from src.audio.long_audio_splitter import find_ffmpeg, probe_audio_media
+from src.audio.long_audio_splitter import (
+    MAX_SONG_SECONDS,
+    find_ffmpeg,
+    probe_audio_media,
+)
 from src.orchestration.native_work import run_native_work
 from src.orchestration.owned_directory import owned_directory
 from src.orchestration.windows_command import run_owned_command_async
@@ -133,7 +137,7 @@ async def process_specialist_source(
     """Prepare one audio source without using reference chart notes for prediction."""
     if qa_mode not in {"none", "local", "frontier", "both"}:
         raise ValueError(f"Unknown QA mode: {qa_mode}")
-    if melody_mode not in {"adaptive", "instrument", "vocal"}:
+    if melody_mode not in {"adaptive", "instrument", "vocal", "spotlight"}:
         raise ValueError(f"Unknown melody mode: {melody_mode}")
     recipe = load_preset(
         preset,
@@ -157,7 +161,7 @@ async def process_specialist_source(
         else:
             raise ValueError(f"Unsupported source kind: {source_kind}")
         media = await run_native_work(probe_audio_media, audio_path)
-        if not 0 < media.duration_sec <= 600:
+        if not 0 < media.duration_sec <= MAX_SONG_SECONDS:
             raise ValueError(
                 "Upload one song up to 10 minutes. Use chart_long_audio.py to split longer recordings."
             )
@@ -183,6 +187,11 @@ async def process_specialist_source(
         if conversion.returncode or not normalized.is_file():
             raise RuntimeError(
                 f"Audio normalization failed: {conversion.stderr[-2000:]}"
+            )
+        decoded = await run_native_work(probe_audio_media, normalized)
+        if not 0 < decoded.duration_sec <= MAX_SONG_SECONDS:
+            raise ValueError(
+                "Upload one song up to 10 minutes. Use chart-long to split longer recordings."
             )
         summary = await run_song_worker(
             {

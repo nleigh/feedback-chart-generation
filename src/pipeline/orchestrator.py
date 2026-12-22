@@ -240,6 +240,14 @@ async def process_single_audio_file(
     gemma_model: str | None = None,
 ) -> str:
     """Process a single local audio file through the pipeline and return the FeedPak path."""
+    from src.audio.long_audio_splitter import MAX_SONG_SECONDS, probe_audio_media
+    from src.orchestration.windows_command import run_cancellable_native
+
+    media = await run_cancellable_native(probe_audio_media, Path(audio_path))
+    if not 0 < media.duration_sec <= MAX_SONG_SECONDS:
+        raise ValueError(
+            "Upload one song up to 10 minutes. Use chart-long to split longer recordings."
+        )
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     file_hash = compute_md5(audio_path)

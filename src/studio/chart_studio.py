@@ -16,7 +16,7 @@ from typing import Any, Literal
 import zipfile
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import yaml
 
 from src.formatting.chart_serializer import build_beat_grid, midi_to_note_name
@@ -44,6 +44,11 @@ from src.security.safepath import safe_join
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FEEDBACK_LIBRARY = Path.home() / ".local" / "share" / "feedback" / "library"
+BASS_STANDARD_OPEN_MIDI: tuple[int, ...] = (28, 33, 38, 43)
+
+
+def _base_open_midi(string_count: int) -> tuple[int, ...]:
+    return BASS_STANDARD_OPEN_MIDI if string_count == 4 else STANDARD_OPEN_MIDI
 
 
 class StudioNote(BaseModel):
@@ -182,12 +187,20 @@ class StudioQARequest(BaseModel):
     qa_mode: Literal["none", "local", "frontier", "both"] = "both"
     notes: list[dict[str, Any]] = Field(default_factory=list)
     open_midi: list[int] = Field(
-        default_factory=lambda: list(STANDARD_OPEN_MIDI), min_length=6, max_length=6
+        default_factory=lambda: list(STANDARD_OPEN_MIDI), min_length=4, max_length=6
     )
     region_start: float | None = Field(default=None, allow_inf_nan=False)
     region_end: float | None = Field(default=None, allow_inf_nan=False)
     title: str = "Studio Chart"
     artist: str = "Unknown Artist"
+
+    @field_validator("open_midi")
+    @classmethod
+    def validate_tuning(cls, tuning: list[int]) -> list[int]:
+        """Require one pitch per bass or guitar string."""
+        if len(tuning) not in (4, 6):
+            raise ValueError("Expected four or six strings")
+        return tuning
 
 
 def build_studio_qa_plan(request: StudioQARequest) -> dict[str, Any]:
@@ -200,14 +213,13 @@ def build_studio_qa_plan(request: StudioQARequest) -> dict[str, Any]:
         scoped = [n for n in notes if r0 <= float(n.get("t", 0.0)) <= r1]
     else:
         scoped = notes
+    base_open = _base_open_midi(len(request.open_midi))
     grips = audit_sounding_grips(
         {
             "notes": notes,
             "tuning": [
                 pitch - base
-                for pitch, base in zip(
-                    request.open_midi, STANDARD_OPEN_MIDI, strict=True
-                )
+                for pitch, base in zip(request.open_midi, base_open, strict=True)
             ],
         },
         start=r0,
@@ -398,8 +410,9 @@ def _normalize_studio_notes(
             int(n.get("fret", n.get("f", 0))),
         ),
     )
+    max_string = max(0, len(open_midi) - 1)
     for idx, n in enumerate(ordered):
-        s = max(0, min(5, int(n.get("string", n.get("s", 0)))))
+        s = max(0, min(max_string, int(n.get("string", n.get("s", 0)))))
         f = max(0, min(max_fret, int(n.get("fret", n.get("f", 0)))))
         t_val = round(max(0.0, float(n.get("t", n.get("time", 0.0)))), 4)
         d_val = round(max(0.0, float(n.get("d", n.get("sus", n.get("dur", 0.12))))), 4)
@@ -468,13 +481,23 @@ def load_studio_chart(
         arr_file = str(chosen_arr["file"])
         arr_data = json.loads(zf.read(arr_file).decode("utf-8"))
 
-    tuning_offsets = list(arr_data.get("tuning") or chosen_arr.get("tuning") or [0] * 6)
-    if len(tuning_offsets) != 6:
-        tuning_offsets = [0] * 6
+    raw_tuning = arr_data.get("tuning") or chosen_arr.get("tuning")
+    is_bass = str(chosen_arr.get("type") or "") == "bass" or (
+        chosen_arr.get("id") == "bass"
+        and isinstance(raw_tuning, list)
+        and len(raw_tuning) == 4
+    )
+    expected = 4 if is_bass else 6
+    base_open = _base_open_midi(expected)
+    tuning_offsets = (
+        [int(offset) for offset in raw_tuning]
+        if isinstance(raw_tuning, list) and len(raw_tuning) == expected
+        else [0] * expected
+    )
     capo = int(arr_data.get("capo", chosen_arr.get("capo", 0)))
     open_midi = [
-        base + int(offset) + capo
-        for base, offset in zip(STANDARD_OPEN_MIDI, tuning_offsets)
+        base + offset + capo
+        for base, offset in zip(base_open, tuning_offsets, strict=True)
     ]
     notes = _normalize_studio_notes(flatten_chord_notes(arr_data), open_midi)
     beats = list(arr_data.get("beats") or [])
@@ -658,8 +681,10 @@ def _validated_export_notes(
 def apply_studio_edit(request: StudioEditRequest) -> dict[str, Any]:
     """Execute one collaborative musician edit and return sanitized chart + diff summary."""
     open_midi = list(request.open_midi)
-    if len(open_midi) != 6:
-        open_midi = list(STANDARD_OPEN_MIDI)
+    if len(open_midi) not in (4, 6):
+        raise ValueError("Expected four or six strings")
+    if request.target_string is not None and request.target_string >= len(open_midi):
+        raise ValueError("String outside arrangement tuning")
     fret_limit = 24
     notes = _normalize_studio_notes(request.notes, open_midi, max_fret=fret_limit)
     before = [dict(n) for n in notes]
@@ -1006,17 +1031,6 @@ def export_studio_feedpak(
     out_dir = (export_dir or (REPO_ROOT / "output")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    open_midi = (
-        list(request.open_midi)
-        if len(request.open_midi) == 6
-        else list(STANDARD_OPEN_MIDI)
-    )
-    tuning_offsets = [
-        pitch - base - request.capo
-        for pitch, base in zip(open_midi, STANDARD_OPEN_MIDI)
-    ]
-    clean_notes = _validated_export_notes(request.notes, open_midi)
-
     with src_pak.open("rb") as stream, zipfile.ZipFile(stream) as src_zf:
         if request.source_sha256:
             stream.seek(0)
@@ -1053,16 +1067,6 @@ def export_studio_feedpak(
         )
         stem_blobs = {name: src_zf.read(name) for name in sidecars if name}
 
-    title = str(request.title or orig_manifest.get("title") or src_pak.stem)
-    artist = str(request.artist or orig_manifest.get("artist") or "Unknown Artist")
-    duration = float(orig_manifest.get("duration") or 0.0)
-    if duration <= 0.0 and clean_notes:
-        duration = round(max(n["t"] + n["d"] for n in clean_notes) + 2.0, 2)
-
-    beats = list(request.beats)
-    if not beats and duration > 0.0:
-        beats = build_beat_grid([], bpm=120.0, duration=duration, beats_per_measure=4)
-
     target_arr_id = str(request.arrangement_id or "lead").strip() or "lead"
     orig_arrs = [
         dict(a)
@@ -1088,10 +1092,28 @@ def export_studio_feedpak(
     target_arr_file = str(
         (matched_orig_arr or {}).get("file") or f"arrangements/{target_arr_id}.json"
     )
+    expected_strings = 4 if target_arr_type == "bass" else 6
+    base_open = _base_open_midi(expected_strings)
+    open_midi = (
+        list(request.open_midi)
+        if len(request.open_midi) == expected_strings
+        else list(base_open)
+    )
     tuning_offsets = [
         pitch - base - request.capo
-        for pitch, base in zip(open_midi, STANDARD_OPEN_MIDI)
+        for pitch, base in zip(open_midi, base_open, strict=True)
     ]
+    clean_notes = _validated_export_notes(request.notes, open_midi)
+
+    title = str(request.title or orig_manifest.get("title") or src_pak.stem)
+    artist = str(request.artist or orig_manifest.get("artist") or "Unknown Artist")
+    duration = float(orig_manifest.get("duration") or 0.0)
+    if duration <= 0.0 and clean_notes:
+        duration = round(max(n["t"] + n["d"] for n in clean_notes) + 2.0, 2)
+
+    beats = list(request.beats)
+    if not beats and duration > 0.0:
+        beats = build_beat_grid([], bpm=120.0, duration=duration, beats_per_measure=4)
 
     lead_notes = (
         [n for n in clean_notes if n.get("layer") != "loop_accompaniment"]
@@ -1148,8 +1170,8 @@ def export_studio_feedpak(
             lead_notes,
             beats,
             open_midi,
-            instrument="guitar",
-            clef="G2",
+            instrument="bass" if target_arr_type == "bass" else "guitar",
+            clef="F4" if target_arr_type == "bass" else "G2",
             label=request.arrangement_name,
             capo=int(request.capo),
             tuning_offsets=tuning_offsets,
@@ -1311,7 +1333,7 @@ def export_studio_tab_formats(
     """Export an edited studio chart to Guitar Tab MusicXML."""
     open_midi = (
         list(request.open_midi)
-        if len(request.open_midi) == 6
+        if len(request.open_midi) in (4, 6)
         else list(STANDARD_OPEN_MIDI)
     )
     clean_notes = _validated_export_notes(request.notes, open_midi)

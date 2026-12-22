@@ -51,6 +51,7 @@ def main() -> None:
     env["UV_PYTHON_DOWNLOADS"] = "never"
     env.pop("PYTHONPATH", None)
     common = ["--offline"] if args.offline else []
+    build_extra = ["--no-build-isolation"] if args.offline else []
     wheels = output / "wheels"
     _run(
         [
@@ -61,6 +62,7 @@ def main() -> None:
             sys.executable,
             "--out-dir",
             str(wheels),
+            *build_extra,
             *common,
             str(root),
         ],

@@ -617,3 +617,20 @@ async def test_recover_upload_without_duplicate_job(
     with pytest.raises(HTTPException) as unknown:
         await server.reconnect_submission(key, "owner-b")
     assert unknown.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_portable_upload_name_spotlight_and_invalid_job(
+    isolated_server: DummyRunner,
+) -> None:
+    response = await server.process_file(
+        UploadFile(filename=r"folder\song.wav", file=BytesIO(b"audio")),
+        "owner-a",
+        "both",
+        melody_mode="spotlight",
+    )
+    assert response["filename"] == "song.wav"
+    assert server.job_store.get(response["job_id"]).melody_mode == "spotlight"
+    with pytest.raises(HTTPException) as exc:
+        server._get_owned_job("invalid", "owner-a")
+    assert exc.value.status_code == 422

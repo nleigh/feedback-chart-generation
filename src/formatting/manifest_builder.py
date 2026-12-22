@@ -9,6 +9,11 @@ import yaml
 from src.models.feedpak_manifest import FeedPakManifest
 
 
+class _NoAliasSafeDumper(yaml.SafeDumper):
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+
 def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
     """Build a FeedPak manifest string in YAML or JSON format from song metadata.
 
@@ -44,10 +49,6 @@ def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
         else:
             arr_dict = dict(arr)
 
-        if "tuning" not in arr_dict:
-            arr_dict["tuning"] = [0, 0, 0, 0, 0, 0]
-        if "capo" not in arr_dict:
-            arr_dict["capo"] = 0
         if "type" not in arr_dict:
             name_lower = str(arr_dict.get("name", "")).lower()
             if "rhythm" in name_lower:
@@ -58,6 +59,12 @@ def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
                 arr_dict["type"] = "vocals"
             else:
                 arr_dict["type"] = "lead"
+        if "tuning" not in arr_dict:
+            arr_dict["tuning"] = (
+                [0, 0, 0, 0] if arr_dict.get("type") == "bass" else [0, 0, 0, 0, 0, 0]
+            )
+        if "capo" not in arr_dict:
+            arr_dict["capo"] = 0
 
         if "name" not in arr_dict:
             arr_dict["name"] = str(arr_dict.get("file", "arrangement"))
@@ -113,7 +120,13 @@ def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
     if fmt.lower() == "json":
         return json.dumps(manifest_data, indent=2)
 
-    return yaml.safe_dump(manifest_data, default_flow_style=False, sort_keys=False)
+    return yaml.dump(
+        manifest_data,
+        Dumper=_NoAliasSafeDumper,
+        default_flow_style=False,
+        sort_keys=False,
+        allow_unicode=True,
+    )
 
 
 def build_manifest_json(metadata: dict[str, Any]) -> str:

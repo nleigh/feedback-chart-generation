@@ -298,7 +298,7 @@ export function FileDropzone({
                 id="run-id-input"
                 type="text"
                 className="url-input"
-                placeholder="e.g. 05f48f61-60a4-4ae2-9235-eeb7ebd5e22e or hex job id"
+                placeholder="e.g. 05f48f6160a44ae29235eeb7ebd5e22e"
                 value={jobIdInput}
                 onChange={(e) => onJobIdInputChange(e.target.value)}
               />
@@ -314,9 +314,10 @@ export function FileDropzone({
               )}
             </div>
             <p className="helper-text">
-              Enter any previous pipeline run ID (e.g.{' '}
-              <code>05f48f61-60a4-4ae2-9235-eeb7ebd5e22e</code>) to inspect its
-              execution state, stage progression, and expandable logs.
+              Enter any previous 32-character hex pipeline run ID (e.g.{' '}
+              <code>05f48f6160a44ae29235eeb7ebd5e22e</code>; hyphens are stripped
+              automatically) to inspect its execution state, stage progression,
+              and expandable logs.
             </p>
           </div>
 

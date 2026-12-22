@@ -11,9 +11,11 @@ import pytest
 
 if "CI" in os.environ:
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-    if "PYTEST_XDIST_WORKER" in os.environ:
-        cache = Path(tempfile.gettempdir()) / "chart-numba" / str(os.getpid())
-        os.environ["NUMBA_CACHE_DIR"] = str(cache)
+
+if "PYTEST_XDIST_WORKER" in os.environ:
+    worker = os.environ["PYTEST_XDIST_WORKER"]
+    cache = Path(tempfile.gettempdir()) / "chart-numba" / f"{worker}-{os.getpid()}"
+    os.environ["NUMBA_CACHE_DIR"] = str(cache)
 
 os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
 os.environ.setdefault("TORCH_DYNAMO_DISABLE", "1")
