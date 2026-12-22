@@ -260,3 +260,15 @@ def test_live_evaluation_keeps_each_run_exports(
         out = tmp_path / variant
         feedpak, _ = _chart(song, reference, out, {}, "fast", None)
         assert feedpak == out / "charts" / song.song_id / "exports" / "lead.feedpak"
+
+
+def test_source_hashes_cannot_cross_partitions() -> None:
+    """Detect a resubmitted recording even across different digest fields."""
+    from src.training.corpus_schema import validate_source_groups
+
+    rows = [
+        dict(split="train", source_sha256="a" * 64),
+        dict(split="val", audio_sha256="A" * 64),
+    ]
+    with pytest.raises(ValueError, match="crosses corpus"):
+        validate_source_groups(rows)

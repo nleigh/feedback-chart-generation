@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 from src.packaging.publication import publish_new
 
-from src.pipeline.job_store import JobStore
-from src.models.job import JobStatus, JobState
+from src.pipeline.job_store import JobStore, settled
+from src.models.job import JobState
 
 
 def archive_history(
@@ -25,11 +25,7 @@ def archive_history(
     seen: dict[str, int] = {}
     planned = []
     for state in states:
-        if (
-            state.status
-            not in {JobStatus.COMPLETED, JobStatus.CANCELLED, JobStatus.FAILED}
-            or state.cleanup_required
-        ):
+        if not settled(state):
             continue
         seen[state.owner_id] = seen.get(state.owner_id, 0) + 1
         if seen[state.owner_id] <= keep or state.updated_at >= cutoff:

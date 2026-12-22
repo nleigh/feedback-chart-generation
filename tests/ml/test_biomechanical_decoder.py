@@ -160,3 +160,11 @@ class TestBiomechanicalDecoder:
 
         # Must be well under 50.0ms per frame in CI environments
         assert duration_ms / 100 < 50.0
+
+
+def test_default_preserves_physical_shift_cost() -> None:
+    """The alternative distance model is opt-in."""
+    a, b = FingeringPosition(string=0, fret=5), FingeringPosition(string=1, fret=15)
+    cost = compute_hand_span_cost(a, b)
+    assert cost == compute_hand_span_cost(a, b, use_physical_fret_distance=True)
+    assert cost != compute_hand_span_cost(a, b, use_physical_fret_distance=False)

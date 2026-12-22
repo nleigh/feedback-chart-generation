@@ -1,0 +1,4 @@
+interface:
+  display_name: "Frontier Chart Review"
+  short_description: "Compare a guitar or bass chart with its recording"
+  default_prompt: "Use $frontier-chart-review to review my final FeedPak against the recording and document the findings."

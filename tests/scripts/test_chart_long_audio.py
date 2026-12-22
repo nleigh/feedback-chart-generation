@@ -317,3 +317,18 @@ class TestChartLongAudioCLI:
                     split_mode="fixed",
                     stop_on_error=True,
                 )
+
+
+def test_timeline_requires_complete_order_and_coverage() -> None:
+    """Reject missing seams, truncated audio and oversized segments."""
+    first = dict(index=1, total_parts=2, start_sec=0, end_sec=5, duration_sec=5)
+    second = dict(index=2, total_parts=2, start_sec=5, end_sec=10, duration_sec=5)
+    chart_long_audio_mod._check_timeline([first, second], 10)
+    for change in (
+        dict(index=1),
+        dict(start_sec=6, duration_sec=4),
+        dict(end_sec=9, duration_sec=4),
+        dict(end_sec=650, duration_sec=645),
+    ):
+        with pytest.raises(ValueError):
+            chart_long_audio_mod._check_timeline([first, {**second, **change}], 10)

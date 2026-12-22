@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from src.pipeline.chart_options import FRONTIER_PROVIDERS
 import hashlib
+import math
 import json
 import subprocess
 import sys
@@ -70,6 +72,7 @@ def _recipe_identity(inputs: tuple[Path, ...]) -> dict[str, Any]:
         "python": sys.version,
         "versions": versions,
         "tart_backend": os.getenv("RS_TART_BACKEND", "").strip().lower(),
+        "bass_reattacks": os.getenv("RS_BASS_REATTACK_REFINEMENT") == "1",
         "assets": {name: _sha256_file(p) for name, p in chart_assets().items()},
         "files": {str(p): _sha256_file(p) for p in declared},
     }
@@ -81,6 +84,45 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _plan_digest(parts: list[dict[str, Any]]) -> str:
+    keys = (
+        "index",
+        "total_parts",
+        "start_sec",
+        "end_sec",
+        "duration_sec",
+        "title",
+        "split_reason",
+    )
+    rows = [[row.get(k) for k in keys] for row in parts]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def _check_timeline(parts: list[dict[str, Any]], duration: float) -> None:
+    end = 0.0
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Invalid source duration")
+    for number, row in enumerate(parts, 1):
+        start, stop, length = (
+            float(row[k]) for k in ("start_sec", "end_sec", "duration_sec")
+        )
+        if (
+            row["index"] != number
+            or row["total_parts"] != len(parts)
+            or not all(math.isfinite(x) for x in (start, stop, length))
+            or start < 0
+            or start > end + 0.001
+            or stop <= end
+            or stop <= start
+            or abs(stop - start - length) > 0.002
+            or length > 600
+        ):
+            raise ValueError(f"Part {number} has an invalid duration, order or seam")
+        end = stop
+    if abs(end - duration) > 0.002:
+        raise ValueError("Segment plan does not cover the recording")
 
 
 def verify_manifest_complete(
@@ -106,6 +148,15 @@ def verify_manifest_complete(
     parts = data.get("parts")
     if not isinstance(parts, list) or not parts:
         return False, ["Manifest contains no parts"]
+    if not all(isinstance(row, dict) for row in parts) or not isinstance(source, dict):
+        errors.append("Invalid recording plan")
+    else:
+        try:
+            _check_timeline(parts, float(source["duration_sec"]))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            errors.append(f"Invalid recording plan: {exc}")
+        if _plan_digest(parts) != data.get("plan_sha256"):
+            errors.append("Changed recording plan")
     identity = data.get("recipe_identity")
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     if not isinstance(identity, dict):
@@ -168,6 +219,7 @@ def build_chart_song_command(
     natural_chords: bool = False,
     simplify_impossible_clusters: bool = False,
     qa_mode: str | None = None,
+    frontier_provider: str = "session",
     muscriptor_model: str | None = None,
     vision_review: bool = False,
     deep_local_polish: bool = False,
@@ -232,6 +284,8 @@ def build_chart_song_command(
         cmd.append("--simplify-impossible-clusters")
     if qa_mode:
         cmd.extend(["--qa-mode", qa_mode])
+        if qa_mode in ("frontier", "both"):
+            cmd.extend(["--frontier-provider", frontier_provider])
     if muscriptor_model:
         cmd.extend(["--muscriptor-model", muscriptor_model])
     if vision_review:
@@ -264,11 +318,58 @@ def _matches_digest(path: Any, digest: Any) -> bool:
         return False
 
 
+def _report_digest(report: dict[str, Any]) -> str:
+    stable = report.copy()
+    status = report.get("qa_completion")
+    if isinstance(status, dict):
+        mutable = {
+            "completed",
+            "status",
+            "frontier",
+            "review_receipt",
+            "review_receipt_sha256",
+            "verdict",
+        }
+        stable["qa_completion"] = {k: v for k, v in status.items() if k not in mutable}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
+
+
+def _review_errors(report: dict[str, Any], part: dict[str, Any]) -> list[str]:
+    status = report.get("qa_completion")
+    if not isinstance(status, dict) or status.get("mode") not in {"frontier", "both"}:
+        return []
+    digest = part.get("feedpak_sha256")
+    if not digest or digest != status.get("feedpak_sha256"):
+        return ["Frontier review targets a different package"]
+    if status.get("frontier") != "reviewed":
+        return ["Frontier review pending"]
+    path = status.get("review_receipt")
+    if not isinstance(path, str) or not _matches_digest(
+        path, status.get("review_receipt_sha256")
+    ):
+        return ["Missing or changed Frontier receipt"]
+    receipt = _read_object(Path(path))
+    if not receipt or receipt.get("feedpak_sha256") != digest:
+        return ["Mismatched Frontier receipt"]
+    review = receipt.get("review")
+    if (
+        not isinstance(review, dict)
+        or review.get("verdict") != status.get("verdict")
+        or not review.get("findings")
+    ):
+        return ["Invalid Frontier verdict or findings"]
+    return []
+
+
 def _artifact_errors(
     part: dict[str, Any], expected_formats: list[str] | tuple[str, ...] | None = None
 ) -> list[str]:
+    path = part.get("report_path")
+    report = _read_object(Path(path)) if isinstance(path, str) else None
+    if report is None or _report_digest(report) != part.get("report_sha256"):
+        return ["Missing or changed chart report"]
     artifacts = part.get("artifacts")
-    issues: list[str] = []
+    issues = _review_errors(report, part)
     if expected_formats is not None and (
         not isinstance(artifacts, dict) or set(artifacts) != set(expected_formats)
     ):
@@ -360,6 +461,7 @@ def chart_long_audio(
     natural_chords: bool = False,
     simplify_impossible_clusters: bool = False,
     qa_mode: str | None = None,
+    frontier_provider: str = "session",
     muscriptor_model: str | None = None,
     vision_review: bool = False,
     deep_local_polish: bool = False,
@@ -441,6 +543,7 @@ def chart_long_audio(
         chapters=chapters,
         silences=silences,
     )
+    _check_timeline([p.to_dict() for p in plans], media.duration_sec)
     selected_parts = parse_part_selection(parts_spec, len(plans))
 
     print(
@@ -492,6 +595,7 @@ def chart_long_audio(
             for plan in plans
         ],
     }
+    manifest["plan_sha256"] = _plan_digest(manifest["parts"])
     if expected_formats is not None:
         manifest["exporters"] = list(expected_formats)
 
@@ -523,6 +627,10 @@ def chart_long_audio(
             and isinstance(previous_settings, dict)
             and previous_settings.get("fade_sec") == fade_sec
             and isinstance(previous_rows, list)
+            and all(isinstance(row, dict) for row in previous_rows)
+            and previous.get("plan_sha256")
+            == manifest["plan_sha256"]
+            == _plan_digest(previous_rows)
         ):
             previous_parts = {
                 row["index"]: row
@@ -588,6 +696,7 @@ def chart_long_audio(
                 natural_chords=natural_chords,
                 simplify_impossible_clusters=simplify_impossible_clusters,
                 qa_mode=qa_mode,
+                frontier_provider=frontier_provider,
                 muscriptor_model=muscriptor_model,
                 vision_review=vision_review,
                 deep_local_polish=deep_local_polish,
@@ -612,7 +721,7 @@ def chart_long_audio(
                 and prior.get("segment_sha256") == entry["segment_sha256"]
                 and prior.get("recipe_sha256") == recipe_sha
                 and prior.get("chart_command_sha256") == command_digest
-                and qa_mode in {None, "none"}
+                and qa_mode in {None, "none", "frontier"}
                 and not (
                     vision_review
                     or deep_local_polish
@@ -624,6 +733,8 @@ def chart_long_audio(
             ):
                 for field in (
                     "chart_work_dir",
+                    "report_path",
+                    "report_sha256",
                     "feedpak",
                     "feedpak_sha256",
                     "notes",
@@ -675,6 +786,8 @@ def chart_long_audio(
                 else None
             )
             if report is not None and artifacts is not None:
+                entry["report_path"] = str(report_path)
+                entry["report_sha256"] = _report_digest(report)
                 entry["status"] = "completed"
                 entry["feedpak"] = report.get("feedpak")
                 entry["feedpak_sha256"] = artifacts.get("feedpak", {}).get("sha256")
@@ -888,6 +1001,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional tuning lock forwarded to chart_song.py (e.g. e_standard).",
     )
     parser.add_argument(
+        "--frontier-provider",
+        choices=("session", *FRONTIER_PROVIDERS),
+        default="session",
+        help="Session keeps Frontier review pending. Explicit API selection sends numeric chart evidence.",
+    )
+    parser.add_argument(
         "--qa-mode",
         choices=("local", "frontier", "both", "none"),
         default=None,
@@ -910,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for splitting and batch-charting long audio recordings."""
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    if args.frontier_provider != "session" and args.qa_mode not in ("frontier", "both"):
+        parser.error("API review requires explicit --qa-mode frontier or both")
     title = args.title or args.audio.stem
     safe_dir = sanitize_filename_component(args.audio.stem, max_len=36)
     work_root = PROJECT_ROOT if (PROJECT_ROOT / "scripts").is_dir() else Path.cwd()
@@ -963,6 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
         natural_chords=args.natural_chords,
         simplify_impossible_clusters=args.simplify_impossible_clusters,
         qa_mode=args.qa_mode,
+        frontier_provider=args.frontier_provider,
         muscriptor_model=args.muscriptor_model,
         vision_review=args.vision_review,
         deep_local_polish=args.deep_local_polish,

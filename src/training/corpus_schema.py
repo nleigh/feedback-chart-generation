@@ -98,6 +98,16 @@ def validate_source_groups(rows: list[dict[str, Any]]) -> None:
                 raise ValueError("IDMT-SMT-Chords is for evaluation only")
         if row.get("evaluation_only") and split != "test":
             raise ValueError("Source is for evaluation only")
+        for field in (
+            "source_sha256",
+            "audio_sha256",
+            "guitar_16k_sha256",
+            "archive_sha256",
+        ):
+            digest = row.get(field)
+            if isinstance(digest, str) and digest and split:
+                if owners.setdefault(("audio", digest.casefold()), split) != split:
+                    raise ValueError("Artist or audio crosses corpus partitions")
         for field in ("source_family", "artist_key", "artist"):
             identity = row.get(field)
             if identity is None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from src.pipeline.chart_options import FRONTIER_PROVIDERS
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -112,6 +113,12 @@ def main(argv: list[str] | None = None) -> None:
         help="Experimental: fuse MuScriptor MIDI into Stage-1 probabilities before AudioFret.",
     )
     parser.add_argument(
+        "--frontier-provider",
+        choices=("session", *FRONTIER_PROVIDERS),
+        default="session",
+        help="Session keeps Frontier review pending. Explicit API selection sends numeric chart evidence.",
+    )
+    parser.add_argument(
         "--qa-mode",
         choices=VALID_QA_MODES,
         default=None,
@@ -131,6 +138,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--force-gpu-lock", action="store_true")
     args = parser.parse_args(argv)
+    if args.frontier_provider != "session" and args.qa_mode not in ("frontier", "both"):
+        parser.error("API review requires explicit --qa-mode frontier or both")
 
     from src.pipeline.preset_loader import load_preset
     from src.pipeline.registry import use_pipeline
@@ -216,6 +225,15 @@ def main(argv: list[str] | None = None) -> None:
             unify_motifs=args.unify_motifs,
             force_gpu_lock=args.force_gpu_lock,
         )
+    if args.frontier_provider != "session":
+        from src.agents.frontier_review import complete_frontier_review
+
+        if not result.get("feedpak"):
+            parser.error("API review requires a FeedPak export")
+        complete_frontier_review(
+            Path(result["feedpak"]), work_dir, provider=args.frontier_provider
+        )
+        result = json.loads((work_dir / "chart_report.json").read_bytes())
     print(json.dumps(result, indent=2))
 
 

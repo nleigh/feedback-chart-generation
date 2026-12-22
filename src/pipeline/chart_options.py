@@ -9,6 +9,7 @@ DEFAULT_MUSCRIPTOR_SELECTION = "auto"
 SUPPORTED_MUSCRIPTOR_MODELS: tuple[str, ...] = ("large", "medium", "small")
 MUSCRIPTOR_MODEL_CHOICES = ("auto", "muscriptor_lora", *SUPPORTED_MUSCRIPTOR_MODELS)
 VALID_CORROBORATORS: tuple[str, ...] = ("auto", "muscriptor", "yourmt3", "off")
+FRONTIER_PROVIDERS = ("openai", "gemini", "anthropic")
 VALID_QA_MODES: tuple[str, ...] = ("none", "local", "frontier", "both")
 
 ChartPreset = Literal["default", "fast", "low_vram", "full_band"]

@@ -19,7 +19,7 @@ def main() -> int:
         config["command"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.STDOUT if config["merge_stderr"] else subprocess.PIPE,
         close_fds=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -40,7 +40,10 @@ def main() -> int:
             if config["stdout_path"] is not None:
                 output = Path(config["stdout_path"]).open("xb")
             consumed = 0
-            while chunk := process.stdout.read(65536):
+            read = (
+                process.stdout.read1 if config["stream_output"] else process.stdout.read
+            )
+            while chunk := read(65536):
                 consumed += len(chunk)
                 if consumed > config["max_stdout_bytes"]:
                     errors.append("stdout_limit_exceeded")
@@ -48,6 +51,8 @@ def main() -> int:
                     break
                 if output is not None:
                     output.write(chunk)
+                    if config["stream_output"]:
+                        output.flush()
             if output is not None:
                 output.flush()
                 import os
@@ -62,7 +67,9 @@ def main() -> int:
             if output is not None:
                 output.close()
 
-    readers = [threading.Thread(target=stderr), threading.Thread(target=stdout)]
+    readers = [threading.Thread(target=stdout)]
+    if process.stderr is not None:
+        readers.append(threading.Thread(target=stderr))
     for reader in readers:
         reader.start()
     code = process.wait()

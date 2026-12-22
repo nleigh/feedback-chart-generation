@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
 import numpy as np
 import pytest
+import soundfile as sf
 
 from src.ml.bass_transcriber import (
     build_alt_bass_notes,
@@ -13,6 +18,7 @@ from src.ml.bass_transcriber import (
     split_repeated_bass_reattacks,
     transcribe_bass_stem,
 )
+from src.ml.tab_note_utils import note_dur, note_fret, note_string, note_time
 
 
 def _karplus_strong_pluck(
@@ -133,7 +139,7 @@ class TestBassTranscriber:
         assert notes[1]["dur"] == 1.15
 
     def test_pedaled_eighth_reattack_splitting_and_zero_tail_ghosts(self) -> None:
-        """8 pedaled A1 eighth notes recover >= 7/8 attacks and 0 ghosts in a 2s fade-out."""
+        """8 pedaled A1 eighth notes recover eight attacks and 0 ghosts in a 2s fade-out."""
         sr = 22050
         # 8 pedaled A1 (MIDI 33, 55 Hz) eighth notes at 120 BPM (0.25s apart), followed by a 2.0s tail.
         total_sec = 4.6
@@ -147,10 +153,11 @@ class TestBassTranscriber:
         merged = [{"t": 0.20, "d": 3.9, "string": 1, "fret": 0, "midi": 33}]
         split = split_repeated_bass_reattacks(merged, audio, sr, bpm=120.0)
 
-        # Must recover >= 7/8 pedaled attacks in [0.15, 2.20] and 0 ghosts in the fade-out [2.25, 4.50].
         attack_notes = [n for n in split if 0.15 <= float(n["t"]) <= 2.20]
         tail_ghosts = [n for n in split if float(n["t"]) > 2.25]
-        assert len(attack_notes) >= 7
+        assert [n["t"] for n in attack_notes] == pytest.approx(
+            [0.2 + k * 0.25 for k in range(8)], abs=0.025
+        )
         assert len(tail_ghosts) == 0
 
     def test_tuning_selection_drop_d_and_b_standard(self) -> None:
@@ -262,7 +269,6 @@ def test_eight_picks_survive_serialization_without_extra_attacks(
     from src.ml.tab_note_utils import finalize_arrangement_notes
     from src.pipeline.stages.arrangement_helpers import _serialize_notes_for_arr
     from src.models.chord_events import flatten_chord_notes
-    import json
 
     audio = np.zeros(int(4.6 * sr), dtype=np.float32)
     expected = [0.2 + i * 0.25 for i in range(8)]
@@ -280,3 +286,218 @@ def test_eight_picks_survive_serialization_without_extra_attacks(
         expected, abs=0.025
     )
     assert [n["midi"] for n in notes] == [33] * 8
+
+
+@pytest.mark.parametrize("sr", [22050, 44100, 48000])
+@pytest.mark.parametrize("monophonic", [False, True])
+@pytest.mark.parametrize("spacing_ms", [75, 100, 125, 150, 250])
+@pytest.mark.parametrize("gap_ms", [10, 35])
+def test_separated_attacks_survive_feedpak(
+    tmp_path: Path,
+    sr: int,
+    monophonic: bool,
+    spacing_ms: int,
+    gap_ms: int,
+) -> None:
+    from src.ml.tab_note_utils import (
+        finalize_arrangement_notes,
+        write_validated_feedpak,
+    )
+    from src.pipeline.stages.arrangement_helpers import _serialize_notes_for_arr
+    from src.models.chord_events import flatten_chord_notes
+
+    audio = np.zeros(int(4.6 * sr), dtype=np.float32)
+    expected = [0.2 + i * (spacing_ms / 1000) for i in range(8)]
+    for i, t in enumerate(expected):
+        _synth_bass_note(
+            audio, sr, t, 2.1 if i == 7 else (spacing_ms - gap_ms) / 1000, 33, amp=0.50
+        )
+    merged = [dict(t=0.2, d=3.9, string=1, fret=0, midi=33)]
+    split = split_repeated_bass_reattacks(
+        merged, audio, sr, monophonic=monophonic, refine_reattacks=True
+    )
+    assert [n["t"] for n in split] == pytest.approx(expected, abs=0.025)
+    notes, offsets, meta = transcribe_bass_stem(
+        audio,
+        sr,
+        duration=4.6,
+        mix_audio=audio.copy(),
+        bpm=120,
+        monophonic=monophonic,
+        refine_reattacks=True,
+    )
+    assert meta["rapid_attack_candidates"] == (8 if spacing_ms <= 150 else 0)
+    assert [n["midi"] for n in notes] == [33] * 8
+    playable = finalize_arrangement_notes(notes, duration=4.6)
+    member = "arrangements/bass.json"
+    bass = dict(name="Bass", capo=0, tuning=offsets)
+    manifest = dict(
+        title="Fast repeats",
+        artist="Generated",
+        duration=4.6,
+        feedpak_version="1.2.0",
+        stems=[dict(id="full", file="stems/full.wav", default=True)],
+        arrangements=[dict(**bass, id="bass", type="rhythm", file=member)],
+    )
+    chart = dict(
+        **bass,
+        notes=_serialize_notes_for_arr(playable, meta["open_midi"], 4.6),
+        beats=[
+            dict(time=i * 0.5, measure=i // 4 + 1 if i % 4 == 0 else -1)
+            for i in range(10)
+        ],
+    )
+    stem = tmp_path / "bass.wav"
+    sf.write(stem, audio, sr)
+    path = write_validated_feedpak(
+        tmp_path / "bass.feedpak",
+        manifest,
+        {member: chart},
+        stem_files={"stems/full.wav": stem},
+    )
+    with ZipFile(path) as package:
+        rows = flatten_chord_notes(json.loads(package.read(member)))
+    actual = [note_time(r) for r in rows]
+    assert actual == pytest.approx(expected, abs=0.025)
+    assert actual == pytest.approx([n["t"] for n in playable], abs=0.0001)
+    assert all(meta["open_midi"][note_string(r)] + note_fret(r) == 33 for r in rows)
+    assert all(
+        note_time(a) + note_dur(a) <= note_time(b) + 0.0001
+        for a, b in zip(rows, rows[1:])
+    )
+
+
+@pytest.mark.parametrize("refined", [False, True])
+def test_bass_layout_preserves_attacks_and_relative_level(refined: bool) -> None:
+    """Keep the sample clock across stereo orientations and phase reversal."""
+    sr = 22050
+    audio = np.zeros(sr * 3, dtype=np.float32)
+    starts = [0.2 + i * 0.25 for i in range(5)]
+    for i, t in enumerate(starts):
+        _synth_bass_note(audio, sr, t, 1.4 if i == 4 else 0.24, 33, amp=0.5)
+    merged = [dict(t=0.2, d=2.4, string=1, fret=0, midi=33)]
+    expected = split_repeated_bass_reattacks(
+        merged, audio, sr, refine_reattacks=refined
+    )
+    assert [n["t"] for n in expected] == pytest.approx(starts, abs=0.025)
+    with pytest.raises(ValueError, match="mono or stereo"):
+        split_repeated_bass_reattacks(merged, np.zeros((3, sr)), sr)
+    for sign in (1, -1):
+        stereo = np.stack([audio, sign * audio])
+        for layout in (stereo, stereo.T, audio[:, None], audio[None, :]):
+            split = split_repeated_bass_reattacks(
+                merged, layout, sr, refine_reattacks=refined
+            )
+            assert split == expected
+        for layout in (stereo, stereo.T):
+            notes, _, meta = transcribe_bass_stem(
+                layout, sr, mix_audio=layout.T, refine_reattacks=refined
+            )
+            assert meta["relative_lufs_db"] == 0
+            assert [n["midi"] for n in notes] == [33] * len(starts)
+            assert [n["t"] for n in notes] == pytest.approx(starts, abs=0.025)
+
+
+@pytest.mark.parametrize("spacing_ms", [80, 90, 115, 125])
+def test_fast_controls_at_gap_limits_with_inverted_channels(
+    monkeypatch: pytest.MonkeyPatch, spacing_ms: int
+) -> None:
+    sr = 44100
+    audio = np.zeros(sr * 3, dtype=np.float32)
+    expected = [0.21 + i * spacing_ms / 1000 for i in range(7)]
+    for i, t in enumerate(expected):
+        _synth_bass_note(
+            audio,
+            sr,
+            t,
+            1.9 if i == 6 else spacing_ms / 1000 - 0.012,
+            33,
+            brightness=0.9,
+        )
+    stereo = np.stack([audio, -audio], axis=1)
+    monkeypatch.delenv("RS_BASS_REATTACK_REFINEMENT", raising=False)
+    original, _, _ = transcribe_bass_stem(stereo, sr)
+    monkeypatch.setenv("RS_BASS_REATTACK_REFINEMENT", "1")
+    notes, _, meta = transcribe_bass_stem(stereo, sr)
+    assert meta["rapid_attack_candidates"] == len(expected)
+    assert [n["t"] for n in notes] == pytest.approx(expected, abs=0.01)
+    baseline, _, _ = transcribe_bass_stem(stereo, sr, refine_reattacks=False)
+    assert baseline == original
+
+
+@pytest.mark.parametrize("midi", [23, 28, 33])
+def test_fast_mode_rejects_sustains_slides_tremolo_and_kick_bleed(midi: int) -> None:
+    sr = 48000
+    t = np.arange(2 * sr) / sr
+    frequency = 440 * 2 ** ((midi - 69) / 12)
+    ringing = np.sin(2 * np.pi * frequency * t) * np.exp(-0.4 * t)
+    glissando = np.sin(2 * np.pi * (frequency * t + 6 * t**2))
+    tremolo = ringing * (1 + 0.15 * np.sin(2 * np.pi * 9 * t))
+    kicks = 0.1 * np.sin(2 * np.pi * 70 * t) * np.exp(-60 * (t % 0.125))
+    notes = [dict(t=0.0, d=2.0, midi=midi)]
+    for audio in (ringing, glissando, tremolo, ringing + kicks):
+        assert (
+            split_repeated_bass_reattacks(notes, audio, sr, refine_reattacks=True)
+            == notes
+        )
+
+
+@pytest.mark.parametrize("midi", [23, 28, 33, 38])
+def test_full_stem_does_not_split_a_continuous_bass_tone(midi: int) -> None:
+    """Exercise energy and flux false positives as well as envelope splitting."""
+    sr = 48000
+    audio = np.zeros(4 * sr, dtype=np.float32)
+    _synth_bass_note(audio, sr, 0.2, 2.5, midi)
+    t = np.arange(len(audio)) / sr
+    bleed = audio.copy()
+    for k in range(8):
+        dt = t - 0.3 - k * 0.14
+        bleed += (
+            0.1
+            * np.sin(2 * np.pi * (80 * dt - 100 * dt**2))
+            * (dt >= 0)
+            * np.exp(-np.maximum(0, dt) * 32)
+        )
+    modulation = np.cos(2 * np.pi * 7 * t)
+    for stem in (
+        audio,
+        bleed,
+        audio * (1 - 0.4 * modulation),
+        audio * (1 - 0.7 * modulation),
+    ):
+        notes, _, meta = transcribe_bass_stem(stem, sr, refine_reattacks=True)
+        assert [n["t"] for n in notes] == pytest.approx([0.2], abs=0.025)
+        if stem is audio or stem is bleed:
+            assert (
+                meta["open_midi"][note_string(notes[0])] + note_fret(notes[0]) == midi
+            )
+        merged = [dict(t=0.2, d=2.5, midi=midi)]
+        assert (
+            split_repeated_bass_reattacks(merged, stem, sr, refine_reattacks=True)
+            == merged
+        )
+
+
+@pytest.mark.parametrize(
+    "spacing_ms,gap_ms,brightness", [(150, -5, 0.9), (175, 10, 0.35), (250, 10, 0.35)]
+)
+def test_soft_repetitions_preserved_across_overlap_and_spacing_limits(
+    spacing_ms: int, gap_ms: int, brightness: float
+) -> None:
+    """Protect soft attacks between stronger picks, including ringing overlaps."""
+    sr = 44100
+    audio = np.zeros(int(sr * 3.7), dtype=np.float32)
+    expected = [0.2 + i * spacing_ms / 1000 for i in range(8)]
+    for i, time in enumerate(expected):
+        _synth_bass_note(
+            audio,
+            sr,
+            time,
+            (spacing_ms - gap_ms) / 1000 if i < 7 else 0.8,
+            33,
+            amp=0.4 if i % 2 == 0 else 0.2,
+            brightness=brightness,
+        )
+    notes, _, _ = transcribe_bass_stem(audio, sr, refine_reattacks=True)
+    assert [n["t"] for n in notes] == pytest.approx(expected, abs=0.025)
+    assert [n["midi"] for n in notes] == [33] * len(expected)

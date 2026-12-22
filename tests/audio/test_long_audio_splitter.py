@@ -243,3 +243,178 @@ class TestHelpersAndFfmpegIntegration:
             assert info.samplerate == 44100
             assert info.channels == 2
             assert info.duration == pytest.approx(seg.plan.duration_sec, abs=0.1)
+
+
+def test_unfaded_pcm_segments_rejoin_sample_exactly(tmp_path: Path) -> None:
+    try:
+        find_ffmpeg()
+    except FileNotFoundError:
+        pytest.skip("ffmpeg not installed")
+    rate = 44100
+    samples = np.random.default_rng(5).integers(
+        -30000, 30000, (rate * 21, 2), dtype=np.int16
+    )
+    source = tmp_path / "continuous.wav"
+    sf.write(source, samples, rate)
+    plans = plan_long_audio_segments(
+        21.0,
+        base_title="Continuous",
+        split_threshold_sec=10,
+        min_segment_sec=5,
+        target_segment_sec=7,
+        max_segment_sec=9,
+    )
+    parts = export_audio_segments(source, plans, tmp_path / "parts", fade_sec=0)
+    assert len(parts) == 3
+    for part in parts:
+        audio, sr = sf.read(part.audio_path, dtype="int16")
+        assert sr == rate
+        start = round(part.plan.start_sec * rate)
+        end = round(part.plan.end_sec * rate)
+        np.testing.assert_array_equal(audio, samples[start:end])
+    assert all(a.plan.end_sec == b.plan.start_sec for a, b in zip(parts, parts[1:]))
+
+
+@pytest.mark.parametrize("ending", ["stall", "cancel"])
+@pytest.mark.asyncio
+async def test_owned_decoder_stops_inherited_log_writer(
+    tmp_path: Path, ending: str
+) -> None:
+    """An inherited pipe cannot hold cleanup open or affect an unrelated process."""
+    import asyncio
+    import subprocess
+    import sys
+    import time
+
+    from src.audio.long_audio_splitter import _media_command
+    from src.orchestration.windows_command import run_cancellable_native
+
+    marker = tmp_path / "updates"
+    writer = (
+        "import sys,time,pathlib\n"
+        "log=pathlib.Path(sys.argv[1])\n"
+        "for i in range(600):\n"
+        "    with log.open('ab') as f: f.write(b'x')\n"
+        "    print('out_time_us=1000',flush=True)\n"
+        "    time.sleep(0.03)\n"
+    )
+    parent = (
+        "import subprocess,sys; "
+        "subprocess.Popen([sys.executable,'-c',sys.argv[1],sys.argv[2]])"
+    )
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    task = asyncio.create_task(
+        run_cancellable_native(
+            _media_command,
+            [sys.executable, "-c", parent, writer, str(marker)],
+            timeout=12,
+            stall_seconds=2,
+        )
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not marker.exists():
+            assert time.monotonic() < deadline and not task.done()
+            await asyncio.sleep(0.02)
+        if ending == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(subprocess.TimeoutExpired) as caught:
+                await task
+            assert caught.value.timeout == 2
+        snapshot = marker.read_bytes()
+        await asyncio.sleep(0.2)
+        assert marker.read_bytes() == snapshot
+        assert other.poll() is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        other.terminate()
+        other.wait(timeout=5)
+
+
+def test_progress_preserves_early_silence_logs(tmp_path: Path) -> None:
+    """Silence records preceding the standard diagnostic tail must survive capture."""
+    import sys
+    from src.audio.long_audio_splitter import _media_command
+
+    script = (
+        "import sys,time\n"
+        "print('silence_start: 1',file=sys.stderr,flush=True)\n"
+        "print('x'*80000,file=sys.stderr,flush=True)\n"
+        "for i in range(8):\n"
+        "    print('out_time_us='+str(i*500000),flush=True)\n"
+        "    time.sleep(0.35)\n"
+        "print('silence_end: 3 | silence_duration: 2',file=sys.stderr)\n"
+    )
+    log = _media_command(
+        [sys.executable, "-c", script], timeout=12, stall_seconds=2, cancelled=None
+    )
+    assert parse_silencedetect_output(log) == [SilenceSpan(1, 3, 2)]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "short", "cancel"])
+def test_failed_replacement_preserves_previous_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Keep the previous WAV until a complete replacement is validated."""
+    import asyncio
+    import subprocess
+    from src.audio import long_audio_splitter as splitter
+
+    src = tmp_path / "source.wav"
+    sf.write(src, np.zeros(8000), 8000)
+    plans = plan_long_audio_segments(1.0, base_title="fixture")
+    destination = tmp_path / "segments"
+    monkeypatch.setattr(splitter, "find_ffmpeg", lambda: "ffmpeg")
+
+    def write(cmd: list[str], **kwargs: object) -> str:
+        sf.write(cmd[-1], np.zeros((44100, 2)), 44100)
+        return ""
+
+    monkeypatch.setattr(splitter, "_media_command", write)
+    (first,) = export_audio_segments(src, plans, destination)
+    original = first.audio_path.read_bytes()
+
+    def interrupt(cmd: list[str], **kwargs: object) -> str:
+        sf.write(cmd[-1], np.ones((4410, 2)), 44100)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        return ""
+
+    monkeypatch.setattr(splitter, "_media_command", interrupt)
+    error = {
+        "short": ValueError,
+        "timeout": subprocess.TimeoutExpired,
+        "cancel": asyncio.CancelledError,
+    }
+    with pytest.raises(error[failure]):
+        export_audio_segments(src, plans, destination, overwrite=True)
+    assert list(destination.iterdir()) == [first.audio_path]
+    assert first.audio_path.read_bytes() == original
+
+
+def test_unknown_duration_uses_stream_then_fails_with_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.audio import long_audio_splitter as splitter
+
+    src = tmp_path / "unknown.raw"
+    src.write_bytes(b"not audio")
+    monkeypatch.setattr(splitter, "find_ffprobe", lambda: "probe")
+    monkeypatch.setattr(
+        splitter,
+        "_media_command",
+        lambda *a,
+        **kw: '{"format":{"duration":"N/A"},"streams":[{"codec_type":"audio","duration":"600.01"}]}',
+    )
+    assert probe_audio_media(src).duration_sec == 600.01
+    monkeypatch.setattr(
+        splitter, "_media_command", lambda *a, **kw: '{"format":{"duration":"N/A"}}'
+    )
+    with pytest.raises(ValueError, match="seekable WAV"):
+        probe_audio_media(src)

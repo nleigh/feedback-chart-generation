@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 import json
@@ -10,12 +11,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
+import time
 from typing import Any, Literal
+
+from src.orchestration.owned_directory import owned_directory
+from src.orchestration.windows_command import run_owned_command
 
 FFMPEG_FALLBACK = Path(r"C:\Program Files\feedback\current\resources\bin\ffmpeg.exe")
 FFPROBE_FALLBACK = Path(r"C:\Program Files\feedback\current\resources\bin\ffprobe.exe")
 
-DEFAULT_SPLIT_THRESHOLD_SEC = 600.0
+MAX_SONG_SECONDS = 600
+DEFAULT_SPLIT_THRESHOLD_SEC = float(MAX_SONG_SECONDS)
 DEFAULT_TARGET_SEGMENT_SEC = 360.0
 DEFAULT_MIN_SEGMENT_SEC = 240.0
 DEFAULT_MAX_SEGMENT_SEC = 480.0
@@ -185,38 +192,113 @@ def find_ffprobe() -> str | None:
     return None
 
 
-def probe_audio_media(audio_path: Path) -> AudioMediaInfo:
+def _decoder_command() -> list[str]:
+    return [
+        find_ffmpeg(),
+        "-nostdin",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-hide_banner",
+    ]
+
+
+def _media_command(
+    command: list[str],
+    *,
+    timeout: float,
+    cancelled: threading.Event | None,
+    stall_seconds: float | None = None,
+) -> str:
+    """Capture a bounded probe or FFmpeg log and supervise its media clock."""
+    with owned_directory(prefix="audio-command-") as folder:
+        log = Path(folder) / "output"
+        last_advance = time.monotonic()
+        last_poll = last_advance
+        position = -1
+
+        def check_progress() -> None:
+            nonlocal last_advance, last_poll, position
+            now = time.monotonic()
+            if stall_seconds is None or now - last_poll < 0.1:
+                return
+            last_poll = now
+            if log.is_file():
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 8192))
+                    for match in re.finditer(
+                        rb"(?m)^out_time_us=(\d+)\r?\n", stream.read(8192)
+                    ):
+                        if (clock := int(match[1])) > position:
+                            position = clock
+                            last_advance = now
+            if now - last_advance >= stall_seconds:
+                raise subprocess.TimeoutExpired(
+                    command, stall_seconds, stderr="FFmpeg media clock stalled"
+                )
+
+        decode = stall_seconds is not None
+        result = run_owned_command(
+            command,
+            timeout_seconds=timeout,
+            stdout_path=log,
+            max_stdout_bytes=16 * 1024 * 1024,
+            cancelled=cancelled,
+            merge_stderr=decode,
+            check_progress=check_progress if decode else None,
+        )
+        output = log.read_text(encoding="utf-8", errors="replace")
+        if result.returncode:
+            raise subprocess.CalledProcessError(
+                result.returncode, command, stderr=result.stderr or output[-65536:]
+            )
+        return output
+
+
+def probe_audio_media(
+    audio_path: Path, *, cancelled: threading.Event | None = None
+) -> AudioMediaInfo:
     """Probe duration, stream parameters, and embedded chapters without decoding audio."""
     resolved = Path(audio_path).resolve(strict=True)
     ffprobe = find_ffprobe()
     if ffprobe is not None:
-        proc = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                "-show_chapters",
-                str(resolved),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        payload = json.loads(proc.stdout or "{}")
+        try:
+            output = _media_command(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    "-show_chapters",
+                    str(resolved),
+                ],
+                timeout=30,
+                cancelled=cancelled,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(
+                "Cannot probe audio. Export a seekable WAV and retry chart-long."
+            ) from exc
+        payload = json.loads(output or "{}")
         streams = payload.get("streams") or []
         audio_stream = next(
             (s for s in streams if s.get("codec_type") == "audio"),
             streams[0] if streams else {},
         )
         fmt = payload.get("format") or {}
-        raw_duration = fmt.get("duration") or audio_stream.get("duration")
-        duration = float(raw_duration) if raw_duration is not None else 0.0
+        duration = 0.0
+        for raw in (fmt.get("duration"), audio_stream.get("duration")):
+            if raw is None:
+                continue
+            try:
+                duration = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(duration) and duration > 0:
+                break
         sample_rate = int(audio_stream.get("sample_rate") or 44100)
         channels = int(audio_stream.get("channels") or 2)
         format_name = str(fmt.get("format_name") or resolved.suffix.lstrip("."))
@@ -248,9 +330,13 @@ def probe_audio_media(audio_path: Path) -> AudioMediaInfo:
 
     import soundfile as sf
 
-    info = sf.info(str(resolved))
+    recovery = "Unknown audio duration. Export a seekable WAV and retry chart-long."
+    try:
+        info = sf.info(str(resolved))
+    except (sf.SoundFileError, TypeError, ValueError) as exc:
+        raise ValueError(recovery) from exc
     if info.duration <= 0.0 or not math.isfinite(info.duration):
-        raise ValueError(f"Unable to determine positive audio duration for {resolved}")
+        raise ValueError(recovery)
     return AudioMediaInfo(
         path=resolved,
         duration_sec=float(info.duration),
@@ -302,7 +388,7 @@ def _finalize_chapters(
 
 
 def parse_timestamps_text(text: str, total_duration_sec: float) -> list[ChapterMarker]:
-    """Parse a timestamp tracklist or CUE sheet into chapter markers."""
+    """Parse a plain text timestamp tracklist or CUE sheet into chapter markers."""
     lines = text.splitlines()
     is_cue = any(_CUE_TRACK_RE.match(line) for line in lines) and any(
         _CUE_INDEX_RE.match(line) for line in lines
@@ -409,15 +495,13 @@ def detect_silences(
     noise_db: float = -35.0,
     min_silence_sec: float = 1.2,
     total_duration_sec: float | None = None,
+    cancelled: threading.Event | None = None,
 ) -> list[SilenceSpan]:
     """Detect quiet gaps in an audio file via streaming ffmpeg ``silencedetect``."""
-    ffmpeg = find_ffmpeg()
     filter_expr = f"silencedetect=noise={noise_db:.1f}dB:d={min_silence_sec:.3f}"
-    proc = subprocess.run(
+    output = _media_command(
         [
-            ffmpeg,
-            "-hide_banner",
-            "-nostats",
+            *_decoder_command(),
             "-i",
             str(Path(audio_path).resolve(strict=True)),
             "-vn",
@@ -427,16 +511,11 @@ def detect_silences(
             "null",
             "-",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
+        timeout=3600,
+        stall_seconds=60,
+        cancelled=cancelled,
     )
-    return parse_silencedetect_output(
-        proc.stderr, total_duration_sec=total_duration_sec
-    )
+    return parse_silencedetect_output(output, total_duration_sec=total_duration_sec)
 
 
 def _plan_interval_bounds(
@@ -664,6 +743,25 @@ def parse_part_selection(spec: str | None, total_parts: int) -> set[int]:
     return selected
 
 
+def _verify_segment(
+    path: Path, plan: AudioSegmentPlan, sample_rate: int, channels: int
+) -> None:
+    import soundfile as sf
+
+    info = sf.info(path)
+    if (
+        info.format not in {"WAV", "WAVEX", "RF64"}
+        or info.samplerate != sample_rate
+        or info.channels != channels
+        or info.subtype != "PCM_16"
+        or info.frames <= 0
+        or abs(info.duration - plan.duration_sec) > 0.1
+    ):
+        raise ValueError(
+            f"Part {plan.index} WAV does not match the planned audio. Re-export the segment."
+        )
+
+
 def export_audio_segments(
     audio_path: Path,
     plans: Sequence[AudioSegmentPlan],
@@ -674,9 +772,10 @@ def export_audio_segments(
     fade_sec: float = 0.05,
     overwrite: bool = False,
     selected_parts: set[int] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> list[ExportedSegment]:
     """Stream-slice planned audio segments to 44.1 kHz stereo WAV files via ffmpeg."""
-    ffmpeg = find_ffmpeg()
+    decoder = _decoder_command()
     src = Path(audio_path).resolve(strict=True)
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -696,7 +795,7 @@ def export_audio_segments(
         if overwrite or not seg_path.is_file() or seg_path.stat().st_size <= 44:
             coarse_seek = max(0.0, plan.start_sec - 2.0)
             fine_seek = max(0.0, plan.start_sec - coarse_seek)
-            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+            cmd = [*decoder, "-y", "-loglevel", "error"]
             if coarse_seek > 0.0:
                 cmd.extend(["-ss", f"{coarse_seek:.3f}"])
             cmd.extend(["-i", str(src)])
@@ -727,17 +826,22 @@ def export_audio_segments(
                     str(int(channels)),
                     "-c:a",
                     "pcm_s16le",
-                    str(seg_path),
                 ]
             )
-            subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            )
+            with owned_directory(prefix=".segment-", parent=out_root) as folder:
+                staged = Path(folder) / "segment.wav"
+                _media_command(
+                    [*cmd, str(staged)],
+                    timeout=900,
+                    stall_seconds=60,
+                    cancelled=cancelled,
+                )
+                _verify_segment(staged, plan, sample_rate, channels)
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError
+                staged.replace(seg_path)
+        else:
+            _verify_segment(seg_path, plan, sample_rate, channels)
 
         exported.append(
             ExportedSegment(

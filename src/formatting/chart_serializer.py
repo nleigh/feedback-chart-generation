@@ -38,7 +38,7 @@ def _normalize_beat_times(
         return times, median_step
     max_step = 60.0 / float(min_bpm)
     subdiv = 1
-    while median_step / subdiv > max_step and subdiv < 32:
+    while median_step / subdiv > max_step + 1e-9 and subdiv < 32:
         subdiv *= 2
     if subdiv == 1:
         return times, median_step

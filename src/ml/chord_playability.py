@@ -9,6 +9,7 @@ from itertools import combinations, groupby, product
 import statistics
 from typing import Any, Literal
 
+from src.models.tuning import STANDARD_OPEN_MIDI
 from src.formatting.chart_serializer import midi_to_note_name
 from src.formatting.chord_shapes import (
     MOVABLE_FINGERINGS,
@@ -79,7 +80,7 @@ def _opened(arrangement: dict[str, Any]) -> tuple[int, ...]:
         raise ValueError("Expected six tuning offsets")
     return tuple(
         p + int(shift) + int(arrangement.get("capo", 0))
-        for p, shift in zip((40, 45, 50, 55, 59, 64), tuning)
+        for p, shift in zip(STANDARD_OPEN_MIDI, tuning)
     )
 
 
@@ -786,10 +787,26 @@ def _clamp_same_string_overlaps(notes: list[dict[str, Any]]) -> None:
         by_string[s] = cur
 
 
+def _common_shape(shape: tuple[int, ...], opened: tuple[int, ...]) -> bool:
+    """Match open and movable shapes only on standard intervals, including capo."""
+    if tuple(x - opened[0] for x in opened) != (0, 5, 10, 15, 19, 24):
+        return False
+    if shape not in OPEN_FINGERINGS and not _is_movable_canonical(shape):
+        return False
+    pitches = [o + f for o, f in zip(opened, shape) if f >= 0]
+    pcs = {p % 12 for p in pitches}
+    return any(
+        tuple(sorted((pc - root) % 12 for pc in pcs))
+        in {(0, 4, 7), (0, 3, 7), (0, 2, 7), (0, 5, 7), (0, 4, 7, 10)}
+        for root in pcs
+    )
+
+
 def revoice_natural_guitar_chords(
     arrangement: dict[str, Any],
     *,
     allow_cluster_simplification: bool = True,
+    prefer_common: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Revoice chords to natural guitar grips and simplify impossible clusters.
 
@@ -932,6 +949,19 @@ def revoice_natural_guitar_chords(
             )
 
         best_cost, _, best_sf = min(score_sf(sf) for sf in safe_cands)
+        promote_common = False
+        if prefer_common and not _common_shape(cur_t6, opened):
+            for cost, _, sf in sorted(score_sf(sf) for sf in safe_cands):
+                candidate = dict(sf)
+                shape = tuple(candidate.get(i, -1) for i in range(6))
+                if cost >= cur_cost or not _common_shape(shape, opened):
+                    continue
+                held = [f for f in shape if f > 0]
+                if held and abs(statistics.median(held) - local_anchor) > 4.5:
+                    continue
+                best_cost, best_sf = cost, sf
+                promote_common = True
+                break
         cur_pitches_by_s = [opened[s] + f for s, f in enumerate(cur_t6) if f >= 0]
         has_crossed = any(
             a >= b for a, b in zip(cur_pitches_by_s, cur_pitches_by_s[1:])
@@ -967,10 +997,12 @@ def revoice_natural_guitar_chords(
                 )
             )
         )
-        if (
-            best_sf != orig_positions
-            and not already_clean_in_box
-            and (cur_cost - best_cost >= 2.2 or _span(group) > 3 or has_crossed)
+        if best_sf != orig_positions and (
+            promote_common
+            or (
+                not already_clean_in_box
+                and (cur_cost - best_cost >= 2.2 or _span(group) > 3 or has_crossed)
+            )
         ):
             for i, (s, f) in zip(idxs, best_sf):
                 notes[i].update(string=s, s=s, fret=f, f=f)
@@ -1293,6 +1325,7 @@ def natural_guitar_notes(
     *,
     capo: int = 0,
     allow_cluster_simplification: bool = True,
+    prefer_common: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply natural chord revoicing and optional cluster simplification to raw notes."""
     if not notes:
@@ -1304,7 +1337,7 @@ def natural_guitar_notes(
         }
     tuning = [
         int(op) - int(base) - int(capo)
-        for op, base in zip(open_midi, (40, 45, 50, 55, 59, 64), strict=True)
+        for op, base in zip(open_midi, STANDARD_OPEN_MIDI, strict=True)
     ]
     wire_notes = []
     for idx, n in enumerate(notes):
@@ -1332,6 +1365,7 @@ def natural_guitar_notes(
     arr_out, report = revoice_natural_guitar_chords(
         {"notes": wire_notes, "tuning": tuning, "capo": int(capo)},
         allow_cluster_simplification=allow_cluster_simplification,
+        prefer_common=prefer_common,
     )
     out_notes: list[dict[str, Any]] = []
     for wn in flatten_chord_notes(arr_out):

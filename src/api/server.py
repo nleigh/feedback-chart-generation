@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from src.orchestration.native_work import await_completion
+from src.pipeline.job_store import JobReceiptError
 import json
 import os
 import shutil
@@ -227,7 +230,10 @@ app.add_middleware(ServicePolicyMiddleware)
 
 
 def _get_owned_job(job_id: str, owner_id: str) -> JobState:
-    state = job_store.get(job_id)
+    try:
+        state = job_store.get(job_id)
+    except JobReceiptError:
+        raise HTTPException(409, "Job receipt requires repair") from None
     if state is None:
         raise HTTPException(status_code=404, detail="Unknown job ID")
     if state.owner_id != owner_id:
@@ -524,23 +530,37 @@ async def _execute_job(
             shutil.rmtree(staging_path)
 
 
-async def _save_upload(file: UploadFile, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+async def _save_upload(file: UploadFile, destination: Path | None) -> str:
+    digest = hashlib.sha256()
     written = 0
+    handle = None
     try:
-        with destination.open("wb") as handle:
-            while chunk := await file.read(1024 * 1024):
+        try:
+            if destination:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                handle = destination.open("wb")
+            while chunk := await await_completion(
+                asyncio.create_task(file.read(1024 * 1024))
+            ):
                 written += len(chunk)
                 if written > MAX_UPLOAD_BYTES:
                     raise HTTPException(
                         status_code=413, detail="Upload exceeds size limit"
                     )
-                handle.write(chunk)
-    except Exception:
-        destination.unlink(missing_ok=True)
+                digest.update(chunk)
+                if handle:
+                    handle.write(chunk)
+        finally:
+            try:
+                if handle:
+                    handle.close()
+            finally:
+                await await_completion(asyncio.create_task(file.close()))
+    except (Exception, asyncio.CancelledError):
+        if handle and destination:
+            destination.unlink(missing_ok=True)
         raise
-    finally:
-        await file.close()
+    return digest.hexdigest()
 
 
 @app.get("/api/pipeline/capabilities")
@@ -552,6 +572,19 @@ async def pipeline_capabilities(
         "presets": describe_presets(),
         "stages": default_registry().describe_capabilities(),
     }
+
+
+def _identity(*values: object) -> str:
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+@app.get("/api/submissions/{submission_id}")
+async def reconnect_submission(
+    submission_id: str, owner_id: str = Depends(get_principal)
+) -> dict[str, str]:
+    """Recover a previously accepted upload without submitting media again."""
+    state = _get_owned_job(_identity(owner_id, submission_id)[:32], owner_id)
+    return {"job_id": state.job_id, "status": state.status.value}
 
 
 @app.post("/api/process", status_code=202)
@@ -568,6 +601,7 @@ async def process_file(
     stage1_backend: Annotated[str | None, Form()] = None,
     corroborator: Annotated[str | None, Form()] = None,
     exporters: Annotated[str | None, Form()] = None,
+    submission_id: Annotated[str | None, Form(pattern=r"^[0-9a-f]{32}$")] = None,
 ) -> dict[str, str]:
     """Create an isolated job for one audio upload."""
     if not file.filename:
@@ -600,18 +634,47 @@ async def process_file(
             status_code=503,
             detail="Charting uploads needs the ML environment. Use Chart Studio to edit existing FeedPaks.",
         )
-    _check_admission(owner_id)
-
-    job_id = uuid.uuid4().hex
+    job_id = (
+        _identity(owner_id, submission_id)[:32] if submission_id else uuid.uuid4().hex
+    )
+    if job_id in pending_uploads:
+        raise HTTPException(409, "Upload already in progress")
+    try:
+        previous = job_store.get(job_id) if submission_id else None
+    except JobReceiptError:
+        raise HTTPException(409, "Job receipt requires repair") from None
+    if not previous:
+        _check_admission(owner_id)
     safe_name = Path(file.filename).name
     destination = STAGING_ROOT / job_id / safe_name
     pending_uploads.add(job_id)
     try:
-        await _save_upload(file, destination)
+        content = await _save_upload(file, None if previous else destination)
     finally:
         pending_uploads.discard(job_id)
+    request_digest = _identity(
+        content,
+        safe_name,
+        qa_mode,
+        melody_mode,
+        compact_grips,
+        preset,
+        separator,
+        stage1_backend,
+        corroborator,
+        formats,
+    )
+    if previous:
+        if previous.owner_id != owner_id or previous.request_sha256 != request_digest:
+            raise HTTPException(409, "Submission ID already has a different request")
+        return {
+            "status": previous.status.value,
+            "job_id": job_id,
+            "filename": safe_name,
+        }
     source_kind = "audio"
     state = JobState(
+        request_sha256=request_digest,
         job_id=job_id,
         owner_id=owner_id,
         source_name=safe_name,

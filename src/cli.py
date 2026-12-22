@@ -16,6 +16,7 @@ from typing import Sequence
 SUBCOMMANDS: tuple[str, ...] = (
     "chart",
     "chart-long",
+    "review",
     "serve",
     "studio",
     "doctor",
@@ -34,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "Subcommands:\n"
         "  chart <audio> [...]       Run the specialist V10 single-song chart workflow\n"
+        "  review <feedpak> [...]    Record a session review or request API review\n"
         "  chart-long <audio> [...]  Split and batch-chart >10-minute recordings\n"
         "  serve [--host] [--port]   Start the FastAPI Job & Chart Studio server\n"
         "  studio [--host] [--port]  Launch Chart Studio on a single cross-platform port\n"
@@ -132,6 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _dispatch_subcommand(subcmd: str, rest: list[str]) -> None:
     """Execute one of the unified CLI subcommands."""
+    if subcmd == "review":
+        from src.agents.frontier_review import main as review
+
+        review(rest)
+        return
     if subcmd == "prepare-corpus":
         from src.training.open_corpus_builder import main as prepare_corpus
 

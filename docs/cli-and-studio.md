@@ -67,3 +67,11 @@ Inside **Chart Studio** (`gui/src/ChartStudio.jsx` + `src/studio/chart_studio.py
 - Upload audio or open generated `.feedpak` packages.
 - Audition synchronized multi-stem audio (`guitar`, `bass`, `drums`, `vocals`, minus-one backing).
 - Click/drag notes, switch pitch-locked string/fret voicings, inspect layer badges (`R·` rhythm, `B·` bass, `V·` vocal), run deterministic grip audits, adjust capo/bends, and export schema-validated `.feedpak` archives.
+
+## Recovery and review
+
+Studio keeps the random submission ID in tab storage. After a connection loss or reload, it requests the job status without retransmitting the recording. If recovery fails, check job history before starting another job. A repeated submission ID must match the same audio bytes, filename and options for the same owner. This protection operates in one local API process. A new upload starts a separate request. Use a single worker for local admission.
+
+The editor saves draft notes, anchors and available edit history in session storage. Reload in the same tab with the same owner, arrangement and unchanged package. Export the result before closing the tab. Treat browser storage as temporary.
+
+See [Frontier review](frontier-review.md) for session and API choices, the JSON format and the review command. For the experimental bass attack refinement, set `RS_BASS_REATTACK_REFINEMENT=1` in the charting environment. Compare isolated repicks and ringing notes before adopting the result. The setting participates in long-recording cache identity.
