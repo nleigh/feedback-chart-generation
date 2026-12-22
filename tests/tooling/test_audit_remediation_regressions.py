@@ -274,3 +274,49 @@ def test_l02_seeded_waveform_augmentations_are_deterministic() -> None:
     b1 = _apply_guitar_waveform_aug(wave, random.Random(67890))
     b2 = _apply_guitar_waveform_aug(wave, random.Random(67890))
     np.testing.assert_array_equal(b1, b2)
+
+
+@pytest.mark.parametrize(
+    ("count", "key", "string"),
+    [(4, "string", 4), (4, "s", -1), (6, "s", 6), (6, "string", -1)],
+)
+def test_export_rejects_out_of_range_strings(count: int, key: str, string: int) -> None:
+    from src.models.tuning import base_open_midi
+    from src.studio.chart_studio import _validated_export_notes
+
+    with pytest.raises(ValueError, match="out of range"):
+        _validated_export_notes(
+            [{"id": "bad", "t": 0.5, "d": 0.4, key: string, "fret": 0}],
+            base_open_midi(count),
+        )
+
+
+def test_shared_open_pitches_and_slide_to_open_string() -> None:
+    from src.models.tuning import base_open_midi, resolve_open_midi
+    from src.models.chord_events import flatten_chord_notes
+    from src.ml.chord_playability import _opened
+    from src.studio.chart_studio import _validated_export_notes
+
+    assert resolve_open_midi(None, is_bass=True) == ([0] * 4, [28, 33, 38, 43])
+    assert resolve_open_midi(None, 2) == ([0] * 6, [42, 47, 52, 57, 61, 66])
+    with pytest.raises(ValueError, match="four or six"):
+        base_open_midi(5)
+    offsets, opened = resolve_open_midi([-2, 0, 0, 0], 1)
+    assert opened == [27, 34, 39, 44]
+    assert _opened({"tuning": offsets, "capo": 1}) == tuple(opened)
+    chord = {
+        "templates": [{"frets": [2, 2, -1, -1, -1, -1]}],
+        "chords": [
+            {
+                "t": 1.0,
+                "id": 0,
+                "notes": [{"s": 0, "f": 2, "sl": 0}, {"s": 1, "f": 2, "vb": True}],
+            }
+        ],
+    }
+    first, second = _validated_export_notes(flatten_chord_notes(chord), opened)
+    assert first["t"] == second["t"] == 1.0
+    assert first["midi"] == 29
+    assert first["slide_to_fret"] == 0
+    assert "slide" in first["techniques"]
+    assert "vibrato" in second["techniques"]

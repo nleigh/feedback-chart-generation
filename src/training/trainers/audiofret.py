@@ -47,7 +47,7 @@ from src.training.runner import (  # noqa: E402
 from src.training.runner import (  # noqa: E402
     save_checkpoint_atomic as _torch_save_atomic,
 )
-from src.training.runner import seed_training  # noqa: E402
+from src.training.runner import seed_training, training_checkpoints  # noqa: E402
 from src.training.runner import (  # noqa: E402
     write_json_atomic as _write_json_atomic,
 )
@@ -1447,9 +1447,10 @@ def _train_audiofret_locked(
         raise ValueError(
             "Balanced exposure requires full context, 1-80 targets and a chunk cap divisible by three"
         )
+    state_ckpt_path, best_ckpt_path = training_checkpoints(
+        "audiofret", out_dir, resume=resume
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    best_ckpt_path = out_dir / "best_audiofret.pt"
-    state_ckpt_path = out_dir / "last_audiofret_state.pt"
     summary_path = out_dir / "audiofret_training_summary.json"
     resolved_mel_cache = (
         mel_cache_path if mel_cache_path is not None else (out_dir / "mel_cache.pt")
@@ -1599,7 +1600,7 @@ def _train_audiofret_locked(
         ).hexdigest(),
     }
     resume_state = None
-    if resume and state_ckpt_path.is_file():
+    if resume:
         resume_state = torch.load(
             str(state_ckpt_path), map_location="cpu", weights_only=False
         )

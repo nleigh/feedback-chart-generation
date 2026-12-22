@@ -28,7 +28,6 @@ from src.ml.chart_arrangement_enhancer import (
 )
 from src.ml.chord_playability import audit_sounding_grips, natural_guitar_notes
 from src.ml.lead_tab_refiner import (
-    STANDARD_OPEN_MIDI,
     detect_chord_shapes,
     generate_fret_hand_anchors,
     valid_guitar_positions,
@@ -40,15 +39,16 @@ from src.ml.tab_note_utils import (
     write_validated_feedpak,
 )
 from src.models.chart import CanonicalBendPoint
+from src.models.tuning import (
+    BASS_STANDARD_OPEN_MIDI as BASS_STANDARD_OPEN_MIDI,
+    STANDARD_OPEN_MIDI,
+    base_open_midi,
+    resolve_open_midi,
+)
 from src.security.safepath import safe_join
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FEEDBACK_LIBRARY = Path.home() / ".local" / "share" / "feedback" / "library"
-BASS_STANDARD_OPEN_MIDI: tuple[int, ...] = (28, 33, 38, 43)
-
-
-def _base_open_midi(string_count: int) -> tuple[int, ...]:
-    return BASS_STANDARD_OPEN_MIDI if string_count == 4 else STANDARD_OPEN_MIDI
 
 
 class StudioNote(BaseModel):
@@ -213,7 +213,7 @@ def build_studio_qa_plan(request: StudioQARequest) -> dict[str, Any]:
         scoped = [n for n in notes if r0 <= float(n.get("t", 0.0)) <= r1]
     else:
         scoped = notes
-    base_open = _base_open_midi(len(request.open_midi))
+    base_open = base_open_midi(len(request.open_midi))
     grips = audit_sounding_grips(
         {
             "notes": notes,
@@ -487,18 +487,10 @@ def load_studio_chart(
         and isinstance(raw_tuning, list)
         and len(raw_tuning) == 4
     )
-    expected = 4 if is_bass else 6
-    base_open = _base_open_midi(expected)
-    tuning_offsets = (
-        [int(offset) for offset in raw_tuning]
-        if isinstance(raw_tuning, list) and len(raw_tuning) == expected
-        else [0] * expected
-    )
     capo = int(arr_data.get("capo", chosen_arr.get("capo", 0)))
-    open_midi = [
-        base + offset + capo
-        for base, offset in zip(base_open, tuning_offsets, strict=True)
-    ]
+    tuning_offsets, open_midi = resolve_open_midi(
+        raw_tuning if isinstance(raw_tuning, list) else None, capo, is_bass=is_bass
+    )
     notes = _normalize_studio_notes(flatten_chord_notes(arr_data), open_midi)
     beats = list(arr_data.get("beats") or [])
     duration = float(manifest.get("duration") or 0.0)
@@ -671,6 +663,12 @@ def _validated_export_notes(
 ) -> list[dict[str, Any]]:
     from src.models.playability import validate_string_intervals
 
+    for note in notes:
+        raw_string = int(note.get("string", note.get("s", 0)))
+        if not 0 <= raw_string < len(open_midi):
+            raise ValueError(
+                f"Note string {raw_string} out of range for {len(open_midi)}-string tuning"
+            )
     clean = _normalize_studio_notes(notes, open_midi)
     if len({note["id"] for note in clean}) != len(clean):
         raise ValueError("Ambiguous note IDs")
@@ -1093,7 +1091,7 @@ def export_studio_feedpak(
         (matched_orig_arr or {}).get("file") or f"arrangements/{target_arr_id}.json"
     )
     expected_strings = 4 if target_arr_type == "bass" else 6
-    base_open = _base_open_midi(expected_strings)
+    base_open = base_open_midi(expected_strings)
     open_midi = (
         list(request.open_midi)
         if len(request.open_midi) == expected_strings
