@@ -49,22 +49,37 @@ class _PosixCommand:
     """Supervise a command helper and its inherited process group."""
 
     def __init__(self, command: list[str]) -> None:
+        self._lock = threading.Lock()
         self.process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, start_new_session=True
         )
 
     def poll(self) -> int | None:
-        state = os.waitid(
-            os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
-        )
-        return None if state is None else state.si_status
+        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            state = os.waitid(
+                os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+            )
+            return None if state is None else state.si_status
+        with self._lock:
+            return self.process.poll()
 
     def close(self) -> None:
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        pgid = self.process.pid
+        with self._lock:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         self.process.wait(timeout=10)
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Process group {pgid} did not terminate in time")
+            time.sleep(0.01)
 
 
 def run_windows_command(

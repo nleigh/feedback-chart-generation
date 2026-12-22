@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,8 +19,15 @@ from typing import Any, Literal
 from src.orchestration.owned_directory import owned_directory
 from src.orchestration.windows_command import run_owned_command
 
-FFMPEG_FALLBACK = Path(r"C:\Program Files\feedback\current\resources\bin\ffmpeg.exe")
-FFPROBE_FALLBACK = Path(r"C:\Program Files\feedback\current\resources\bin\ffprobe.exe")
+_FEEDBACK_BIN = (
+    Path(os.environ.get("ProgramFiles", ""))
+    / "feedback"
+    / "current"
+    / "resources"
+    / "bin"
+)
+FFMPEG_FALLBACK = _FEEDBACK_BIN / "ffmpeg.exe"
+FFPROBE_FALLBACK = _FEEDBACK_BIN / "ffprobe.exe"
 
 MAX_SONG_SECONDS = 600
 DEFAULT_SPLIT_THRESHOLD_SEC = float(MAX_SONG_SECONDS)
@@ -175,7 +183,7 @@ def find_ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    if FFMPEG_FALLBACK.is_file():
+    if os.environ.get("ProgramFiles") and FFMPEG_FALLBACK.is_file():
         return str(FFMPEG_FALLBACK)
     raise FileNotFoundError(
         "ffmpeg executable not found on PATH or in FeedBack resources."
@@ -187,7 +195,7 @@ def find_ffprobe() -> str | None:
     found = shutil.which("ffprobe")
     if found:
         return found
-    if FFPROBE_FALLBACK.is_file():
+    if os.environ.get("ProgramFiles") and FFPROBE_FALLBACK.is_file():
         return str(FFPROBE_FALLBACK)
     return None
 

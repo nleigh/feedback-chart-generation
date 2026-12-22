@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ntpath
 from src.orchestration.native_work import await_completion
 from src.pipeline.job_store import JobReceiptError
 import json
@@ -234,6 +235,8 @@ def _get_owned_job(job_id: str, owner_id: str) -> JobState:
         state = job_store.get(job_id)
     except JobReceiptError:
         raise HTTPException(409, "Job receipt requires repair") from None
+    except ValueError:
+        raise HTTPException(422, "Invalid job ID") from None
     if state is None:
         raise HTTPException(status_code=404, detail="Unknown job ID")
     if state.owner_id != owner_id:
@@ -593,7 +596,7 @@ async def process_file(
     owner_id: str = Depends(get_principal),
     qa_mode: Annotated[Literal["none", "local", "frontier", "both"], Form()] = "none",
     melody_mode: Annotated[
-        Literal["adaptive", "instrument", "vocal"], Form()
+        Literal["adaptive", "instrument", "vocal", "spotlight"], Form()
     ] = "adaptive",
     compact_grips: Annotated[bool, Form()] = False,
     preset: Annotated[ChartPreset, Form()] = "default",
@@ -606,7 +609,10 @@ async def process_file(
     """Create an isolated job for one audio upload."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file uploaded")
-    suffix = Path(file.filename).suffix.lower()
+    safe_name = ntpath.basename(file.filename).strip()
+    if not safe_name or safe_name in {".", ".."}:
+        raise HTTPException(400, "Invalid filename")
+    suffix = Path(safe_name).suffix.lower()
     allowed = {".wav", ".mp3", ".ogg", ".flac", ".m4a"}
     if suffix not in allowed:
         raise HTTPException(status_code=400, detail="Unsupported file type")
@@ -645,7 +651,6 @@ async def process_file(
         raise HTTPException(409, "Job receipt requires repair") from None
     if not previous:
         _check_admission(owner_id)
-    safe_name = Path(file.filename).name
     destination = STAGING_ROOT / job_id / safe_name
     pending_uploads.add(job_id)
     try:

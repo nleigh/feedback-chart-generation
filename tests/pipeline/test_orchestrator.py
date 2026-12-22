@@ -81,7 +81,11 @@ async def test_run_pipeline_success(
         mock_build_manifest.return_value = "title: new_track"
 
         # Execute
-        await run_pipeline(input_dir, output_dir, log_file)
+        with patch(
+            "src.audio.long_audio_splitter.probe_audio_media",
+            return_value=MagicMock(duration_sec=12),
+        ):
+            await run_pipeline(input_dir, output_dir, log_file)
 
         # Verify
         mock_find_files.assert_called_once_with(input_dir)
@@ -136,7 +140,11 @@ async def test_run_pipeline_error_handling(
         mock_route_audio.side_effect = RuntimeError("Demucs failed")
 
         # The orchestrator catches the exception and logs it, so run_pipeline should finish without raising
-        await run_pipeline(input_dir, output_dir, log_file)
+        with patch(
+            "src.audio.long_audio_splitter.probe_audio_media",
+            return_value=MagicMock(duration_sec=12),
+        ):
+            await run_pipeline(input_dir, output_dir, log_file)
 
         # Verify that append_hash was NOT called because it failed
         mock_append_hash.assert_not_called()

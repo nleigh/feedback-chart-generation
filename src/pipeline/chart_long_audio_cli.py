@@ -336,12 +336,39 @@ def _report_digest(report: dict[str, Any]) -> str:
 
 def _review_errors(report: dict[str, Any], part: dict[str, Any]) -> list[str]:
     status = report.get("qa_completion")
-    if not isinstance(status, dict) or status.get("mode") not in {"frontier", "both"}:
+    requested = report.get("qa_mode")
+    if requested in ("local", "frontier", "both") and (
+        not isinstance(status, dict) or status.get("mode") != requested
+    ):
+        return ["Missing or inconsistent QA status"]
+    if not isinstance(status, dict) or status.get("mode") in {None, "none"}:
         return []
+    mode = status.get("mode")
     digest = part.get("feedpak_sha256")
     if not digest or digest != status.get("feedpak_sha256"):
-        return ["Frontier review targets a different package"]
-    if status.get("frontier") != "reviewed":
+        return ["Review targets a different package"]
+    if mode in ("local", "both") and (
+        status.get("completed") is not True or status.get("status") != "reviewed"
+    ):
+        return ["Local review pending"]
+    if mode == "local":
+        local_path = status.get("review_receipt")
+        if local_path is None and not status.get("review_receipt_sha256"):
+            return []
+        if not isinstance(local_path, str) or not _matches_digest(
+            local_path, status.get("review_receipt_sha256")
+        ):
+            return ["Missing or changed local receipt"]
+        local_receipt = _read_object(Path(local_path))
+        if not local_receipt or local_receipt.get("feedpak_sha256") != digest:
+            return ["Mismatched local receipt"]
+        return []
+    if (
+        mode not in ("frontier", "both")
+        or status.get("completed") is not True
+        or status.get("status") != "reviewed"
+        or status.get("frontier") != "reviewed"
+    ):
         return ["Frontier review pending"]
     path = status.get("review_receipt")
     if not isinstance(path, str) or not _matches_digest(
@@ -721,7 +748,7 @@ def chart_long_audio(
                 and prior.get("segment_sha256") == entry["segment_sha256"]
                 and prior.get("recipe_sha256") == recipe_sha
                 and prior.get("chart_command_sha256") == command_digest
-                and qa_mode in {None, "none", "frontier"}
+                and qa_mode in {None, "none", "local", "frontier", "both"}
                 and not (
                     vision_review
                     or deep_local_polish

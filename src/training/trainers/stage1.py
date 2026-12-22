@@ -307,7 +307,11 @@ def _apply_guitar_waveform_aug(
     if rng.random() < 0.30:
         noise_db = rng.uniform(-54.0, -40.0)
         noise_std = float(10.0 ** (noise_db / 20.0))
-        white = np.random.normal(0.0, 1.0, size=y.shape).astype(np.float32)
+        white = (
+            np.random.default_rng(rng.getrandbits(64))
+            .normal(0.0, 1.0, size=y.shape)
+            .astype(np.float32)
+        )
         if rng.random() < 0.60:
             pink = lfilter(_PINK_B, _PINK_A, white).astype(np.float32)
             pink_std = float(np.std(pink)) + 1e-8

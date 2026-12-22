@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from src.pipeline.chart_options import FRONTIER_PROVIDERS
 from dataclasses import replace
 import json
@@ -174,6 +175,20 @@ def main(argv: list[str] | None = None) -> None:
     work_dir = args.work_dir or (
         PROJECT_ROOT / "scratch" / f"chart-{args.audio.stem[:32]}"
     )
+    effective_qa = (
+        args.qa_mode
+        if (
+            args.qa_mode
+            or args.vision_review
+            or args.deep_local_polish
+            or args.adjudicate_techniques
+        )
+        else preset.qa_mode
+    )
+    review_before_sync = args.sync_feedback and effective_qa in (
+        "frontier",
+        "both",
+    )
     with use_pipeline(pipeline):
         result = chart_song(
             args.audio,
@@ -208,20 +223,13 @@ def main(argv: list[str] | None = None) -> None:
             stage1_backend=args.stage1_backend or "tart",
             stage1_prob_fusion=args.stage1_prob_fusion,
             audiofret_ckpt=args.audiofret_ckpt,
-            qa_mode=args.qa_mode
-            if (
-                args.qa_mode
-                or args.vision_review
-                or args.deep_local_polish
-                or args.adjudicate_techniques
-            )
-            else preset.qa_mode,
+            qa_mode=effective_qa,
             vision_review=args.vision_review,
             deep_local_polish=args.deep_local_polish,
             adjudicate_techniques=args.adjudicate_techniques,
             vlm_base_url=args.vlm_url,
             jury_base_url=args.jury_url,
-            sync_feedback=args.sync_feedback,
+            sync_feedback=args.sync_feedback and not review_before_sync,
             unify_motifs=args.unify_motifs,
             force_gpu_lock=args.force_gpu_lock,
         )
@@ -234,6 +242,18 @@ def main(argv: list[str] | None = None) -> None:
             Path(result["feedpak"]), work_dir, provider=args.frontier_provider
         )
         result = json.loads((work_dir / "chart_report.json").read_bytes())
+    if review_before_sync:
+        from src.packaging.publication import deliver_reviewed_chart
+
+        status = result.get("qa_completion") or {}
+        if status.get("completed") is True and status.get("verdict") == "playtest":
+            deliver_reviewed_chart(Path(result["feedpak"]), work_dir)
+        else:
+            result["sync_feedback_deferred"] = True
+            result["sync_feedback_note"] = (
+                "FeedBack sync deferred. Use review --sync-feedback after review clears the package for playtesting."
+            )
+            print(result["sync_feedback_note"], file=sys.stderr)
     print(json.dumps(result, indent=2))
 
 

@@ -60,3 +60,22 @@ def deliver_chart(source: Path, status: dict, library: Path) -> Path:
     if not library.is_dir():
         raise FileNotFoundError("FeedBack library unavailable")
     return publish_feedpak(source, library / source.name, expected_sha256=expected)
+
+
+def deliver_reviewed_chart(package: Path, work_dir: Path) -> Path:
+    """Verify the recorded review against the package before explicit publication."""
+    import json
+    from src.pipeline.chart_long_audio_cli import _review_errors
+
+    report = json.loads((work_dir / "chart_report.json").read_bytes())
+    status = report.get("qa_completion") or {}
+    if status.get("mode") not in ("frontier", "both"):
+        raise ValueError("Expected a Frontier review")
+    errors = _review_errors(report, {"feedpak_sha256": _digest(package).hex()})
+    if errors:
+        raise ValueError("; ".join(errors))
+    library = Path(
+        os.environ.get("FEEDBACK_LIBRARY_DIR")
+        or Path.home() / ".local/share/feedback/library"
+    )
+    return deliver_chart(package, status, library)

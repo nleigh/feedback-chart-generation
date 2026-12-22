@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -491,7 +492,7 @@ def fit_temporal_technique_head(
     val_probs = torch.sigmoid(val_logits).numpy()
     y_eval = np.asarray(eval_labels, dtype=np.float32)
     thresholds: dict[str, float] = {}
-    class_metrics: dict[str, dict[str, float]] = {}
+    class_metrics: dict[str, dict[str, Any]] = {}
     for c_i, name in enumerate(head.classes):
         f1, th = _threshold_from_probs(val_probs[:, c_i], y_eval[:, c_i])
         thresholds[name] = th
@@ -508,6 +509,16 @@ def fit_temporal_technique_head(
         "class_metrics": class_metrics,
     }
     return head, metrics
+
+
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
 
 
 def save_temporal_technique_head(
@@ -535,32 +546,46 @@ def save_temporal_technique_head(
         raise ValueError(f"Unsupported temporal technique head suffix: {suffix}")
     metadata = {
         "temporal_head_version": head.version,
-        "config": json.dumps(head.config_dict()),
-        "classes": json.dumps(list(head.classes)),
+        "config": json.dumps(head.config_dict(), allow_nan=False),
+        "classes": json.dumps(list(head.classes), allow_nan=False),
         "thresholds": json.dumps(
-            {k: round(float(v), 4) for k, v in head.thresholds.items()}
+            {k: round(float(v), 4) for k, v in head.thresholds.items()},
+            allow_nan=False,
         ),
-        "training_summary": json.dumps(training_summary or {}),
+        "training_summary": json.dumps(
+            _sanitize_json(training_summary or {}), allow_nan=False
+        ),
     }
     target.parent.mkdir(parents=True, exist_ok=True)
-    if suffix == ".safetensors":
-        from safetensors.torch import save_file
+    import os
+    import tempfile
 
-        save_file(
-            {k: v.detach().cpu() for k, v in head.state_dict().items()},
-            str(target),
-            metadata=metadata,
-        )
-    else:
-        torch.save(
-            {
-                "state_dict": {
-                    k: v.detach().cpu() for k, v in head.state_dict().items()
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, suffix=suffix)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if suffix == ".safetensors":
+            from safetensors.torch import save_file
+
+            save_file(
+                {k: v.detach().cpu() for k, v in head.state_dict().items()},
+                str(tmp_path),
+                metadata=metadata,
+            )
+        else:
+            torch.save(
+                {
+                    "state_dict": {
+                        k: v.detach().cpu() for k, v in head.state_dict().items()
+                    },
+                    "metadata": metadata,
                 },
-                "metadata": metadata,
-            },
-            target,
-        )
+                tmp_path,
+            )
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return target
 
 

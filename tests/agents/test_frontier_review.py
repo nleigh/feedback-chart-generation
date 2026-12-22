@@ -281,3 +281,75 @@ def test_named_bass_uses_four_string_register(tmp_path: Path) -> None:
         )
     with ZipFile(tmp_path / "bass.feedpak") as archive:
         assert _tab(archive) == {"bass": [[1.0, 0, 3, 0.5, 30]]}
+
+
+def test_defer_sync_until_session_clears_exact_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from src.agents.frontier_review import main
+    from src.packaging.publication import deliver_reviewed_chart
+
+    package = _fixture(tmp_path)
+    library = tmp_path / "library"
+    library.mkdir()
+    monkeypatch.setenv("FEEDBACK_LIBRARY_DIR", str(library))
+    worker = Mock(
+        return_value=json.loads((tmp_path / "chart_report.json").read_bytes())
+    )
+    monkeypatch.setattr("src.pipeline.song_workflow.chart_song", worker)
+    chart_song_cli.main(
+        [
+            "song.wav",
+            "--work-dir",
+            str(tmp_path),
+            "--qa-mode",
+            "frontier",
+            "--sync-feedback",
+        ]
+    )
+    assert not worker.call_args.kwargs["sync_feedback"]
+    assert json.loads(capsys.readouterr().out)["sync_feedback_deferred"]
+    session = tmp_path / "session.json"
+    response = dict(
+        **_response(), reviewer="Session", feedpak_sha256=file_digest(package)
+    )
+    args = [
+        str(package),
+        "--work-dir",
+        str(tmp_path),
+        "--session-review",
+        str(session),
+        "--sync-feedback",
+    ]
+    session.write_text(json.dumps(response))
+    with pytest.raises(ValueError, match="cleared"):
+        main(args)
+    assert not list(library.iterdir())
+    response["verdict"] = "playtest"
+    session.write_text(json.dumps(response))
+    main(args)
+    assert (library / package.name).read_bytes() == package.read_bytes()
+    package.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="different package"):
+        deliver_reviewed_chart(package, tmp_path)
+
+
+def test_resume_checks_local_status_and_optional_receipt(tmp_path: Path) -> None:
+    from src.pipeline.chart_long_audio_cli import _review_errors
+
+    part = {"feedpak_sha256": "a" * 64}
+    status = dict(mode="local", completed=False, status="pending", **part)
+    report = dict(qa_mode="local", qa_completion=status)
+    assert _review_errors(report, part)
+    status.update(completed=True, status="reviewed")
+    assert not _review_errors(report, part)
+    receipt = tmp_path / "local.json"
+    receipt.write_text(json.dumps(part))
+    status.update(
+        review_receipt=str(receipt), review_receipt_sha256=file_digest(receipt)
+    )
+    assert not _review_errors(report, part)
+    receipt.write_text("{}")
+    assert _review_errors(report, part)
+    report["qa_mode"] = "both"
+    assert _review_errors(report, part)

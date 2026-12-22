@@ -72,7 +72,7 @@ DUAL_EVAL_INSTRUMENTS: tuple[str, ...] = (
 )
 
 
-def ensure_muscriptor_importable() -> Path | None:
+def ensure_muscriptor_importable(*, strict: bool = False) -> Path | None:
     """Ensure the `muscriptor` package is importable, discovering local uv cache if needed."""
     try:
         import muscriptor  # noqa: F401
@@ -112,9 +112,11 @@ def ensure_muscriptor_importable() -> Path | None:
             import muscriptor  # noqa: F401
 
             return hit.parent
-    raise ImportError(
-        "Could not import `muscriptor`. Install or prime cache with `uvx --torch-backend=cu128 muscriptor --help`."
-    )
+    if strict:
+        raise ImportError(
+            "Could not import `muscriptor`. Install or prime cache with `uvx --torch-backend=cu128 muscriptor --help`."
+        )
+    return None
 
 
 def _apply_waveform_aug(wave: np.ndarray, rng: random.Random) -> np.ndarray:
@@ -130,9 +132,10 @@ def _apply_waveform_aug(wave: np.ndarray, rng: random.Random) -> np.ndarray:
         y = y - alpha * shifted
     if rng.random() < 0.25:
         noise_db = rng.uniform(-54.0, -42.0)
-        y += np.random.normal(
-            0.0, float(10.0 ** (noise_db / 20.0)), size=y.shape
-        ).astype(np.float32)
+        np_rng = np.random.default_rng(rng.getrandbits(64))
+        y += np_rng.normal(0.0, float(10.0 ** (noise_db / 20.0)), size=y.shape).astype(
+            np.float32
+        )
     peak = float(np.max(np.abs(y))) if y.size else 0.0
     if peak > 0.99:
         y *= 0.99 / peak
@@ -671,7 +674,7 @@ def export_corpus_lead_midis(
     force_gpu_lock: bool = False,
 ) -> dict[str, Any]:
     """Batch-transcribe corpus songs with merged MuScriptor-LoRA into per-song Lead MIDIs."""
-    ensure_muscriptor_importable()
+    ensure_muscriptor_importable(strict=True)
     from muscriptor.events import NoteEndEvent, NoteStartEvent
     from muscriptor.models.lm import TorchAutocast
     from muscriptor.transcription_model import TranscriptionModel
@@ -788,7 +791,7 @@ def train_muscriptor_lora(
     force_gpu_lock: bool = False,
 ) -> dict[str, Any]:
     """Fine-tune MuScriptor with guitar corpus Dual-Program LoRA and export merged safetensors."""
-    ensure_muscriptor_importable()
+    ensure_muscriptor_importable(strict=True)
     from muscriptor.models.lm import TorchAutocast
     from muscriptor.transcription_model import TranscriptionModel
 

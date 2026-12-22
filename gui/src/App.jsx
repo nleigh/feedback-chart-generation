@@ -367,20 +367,28 @@ function App() {
   };
 
   const loadPastJob = async (targetJobId) => {
-    if (!targetJobId) return;
+    const normalizedId = String(targetJobId || '').trim().replace(/-/g, '').toLowerCase();
+    if (!normalizedId) return;
+    if (!/^[0-9a-f]{32}$/.test(normalizedId)) {
+      setJobId('');
+      setStatus('error');
+      setErrorMessage('Invalid job ID. Enter a 32-character hex job ID.');
+      return;
+    }
+    setErrorMessage('');
     setStatus('processing');
-    setJobId(targetJobId);
+    setJobId(normalizedId);
     setEvents([
       {
         type: 'upload',
-        data: { message: `Loading run state for Job ID: ${targetJobId}` },
+        data: { message: `Loading run state for Job ID: ${normalizedId}` },
         time: new Date(),
       },
     ]);
 
     try {
       // 1. Fetch job state
-      const res = await fetch(`${API_BASE}/api/jobs/${targetJobId}`, {
+      const res = await fetch(`${API_BASE}/api/jobs/${normalizedId}`, {
         headers: authHeaders(),
       });
       if (!res.ok) {
@@ -399,11 +407,12 @@ function App() {
       if (data.error) setErrorMessage(data.error);
 
       // 2. Fetch logs & events
-      await fetchJobLogs(targetJobId);
-      fetchReport(targetJobId);
-      fetchQaImages(targetJobId);
-      fetchCheckpoints(targetJobId);
+      await fetchJobLogs(normalizedId);
+      fetchReport(normalizedId);
+      fetchQaImages(normalizedId);
+      fetchCheckpoints(normalizedId);
     } catch (err) {
+      setJobId('');
       setStatus('error');
       setErrorMessage(err.message);
     }

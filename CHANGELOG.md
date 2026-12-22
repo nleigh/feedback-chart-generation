@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve bass tunings and GP5 chord techniques, check decoded upload duration, and defer library copies until requested reviews clear the package.
+- Protect training window boundaries, seed waveform augmentation and save technique checkpoints atomically.
+
 - Keep exact 70 BPM grids intact, validate chord references and four-string bass offsets, and preserve GP5 timing.
 - Check long recording coverage, decoder output, resumable parts, report identity and Frontier receipts. Regenerate older part manifests in a fresh work directory.
 - Recover Studio uploads by owner and request ID, drain interrupted reads and closes, and retain draft history.

@@ -76,11 +76,12 @@ def _span(notes: list[dict[str, Any]]) -> int:
 
 def _opened(arrangement: dict[str, Any]) -> tuple[int, ...]:
     tuning = arrangement.get("tuning", [0] * 6)
-    if len(tuning) != 6:
-        raise ValueError("Expected six tuning offsets")
+    if len(tuning) not in (4, 6):
+        raise ValueError("Expected four or six tuning offsets")
+    base = (28, 33, 38, 43) if len(tuning) == 4 else STANDARD_OPEN_MIDI
     return tuple(
         p + int(shift) + int(arrangement.get("capo", 0))
-        for p, shift in zip(STANDARD_OPEN_MIDI, tuning)
+        for p, shift in zip(base, tuning, strict=True)
     )
 
 

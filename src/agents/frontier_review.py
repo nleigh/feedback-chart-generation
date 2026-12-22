@@ -264,6 +264,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("feedpak", type=Path)
     parser.add_argument("--work-dir", required=True, type=Path)
+    parser.add_argument(
+        "--sync-feedback",
+        action="store_true",
+        help="Publish only a completed playtest review to the local library",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--provider", choices=FRONTIER_PROVIDERS)
     mode.add_argument("--session-review", type=Path)
@@ -274,6 +279,10 @@ def main(argv: list[str] | None = None) -> None:
         provider=args.provider,
         session_review=args.session_review,
     )
+    if args.sync_feedback:
+        from src.packaging.publication import deliver_reviewed_chart
+
+        deliver_reviewed_chart(args.feedpak, args.work_dir)
     print(json.dumps(receipt, indent=2))
 
 
