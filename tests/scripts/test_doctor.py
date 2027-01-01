@@ -65,3 +65,26 @@ class TestDoctor:
         assert preflight["stage1_sha256_verified"] is False
         assert any("SHA-256 mismatch" in problem for problem in preflight["missing"])
         assert "kong_stage1" in preflight["components"]
+
+    def test_stem_fission_preset_checks_both_separators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.audio import stem_fission_runner
+
+        config = tmp_path / "selection.yaml"
+        config.write_text("separator: stem_fission\n", encoding="utf-8")
+        monkeypatch.setattr(doctor, "resolve_models_dir", lambda: tmp_path)
+        monkeypatch.setattr(
+            doctor, "separator_problems", lambda _: ["Missing SW config"]
+        )
+        monkeypatch.setattr(stem_fission_runner, "available", lambda: False)
+        report = doctor.inspect_preset("default", config, None)
+        assert "stem_fission" in report["components"]
+        assert "bs_roformer" in report["components"]
+        assert "Missing SW config" in report["missing"]
+        assert any("STEM_FISSION_PYTHON" in issue for issue in report["missing"])
+        assert report["ready"] is False
+
+        config.write_text("separator: none\n", encoding="utf-8")
+        report = doctor.inspect_preset("default", config, None)
+        assert not any("STEM_FISSION_PYTHON" in issue for issue in report["missing"])

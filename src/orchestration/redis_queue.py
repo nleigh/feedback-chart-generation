@@ -32,7 +32,7 @@ class BrokerOutcomeUnknown(RuntimeError):
 
     @property
     def is_transport_error(self) -> bool:
-        """Distinguish dropped connections from rejected commands and bad credentials."""
+        """Recognize transient transport and promotion errors, excluding bad credentials."""
         from redis import exceptions
 
         return isinstance(
@@ -40,6 +40,8 @@ class BrokerOutcomeUnknown(RuntimeError):
             (
                 exceptions.ConnectionError,
                 exceptions.TimeoutError,
+                exceptions.ReadOnlyError,
+                exceptions.MasterDownError,
                 ConnectionError,
                 TimeoutError,
             ),

@@ -25,7 +25,45 @@ def _make_wav(path: Path, duration_sec: float = 14.0, sr: int = 22050) -> Path:
     return path
 
 
+@pytest.mark.usefixtures("isolated_recipe_assets")
 class TestChartLongAudioCLI:
+    @pytest.mark.parametrize("removed", [False, True])
+    def test_reject_changed_recipe_before_marking_complete(
+        self, tmp_path: Path, removed: bool
+    ) -> None:
+        """An output cannot be reused if a model changed during transcription."""
+        source = _make_wav(tmp_path / "source.wav", duration_sec=2.0)
+        work = tmp_path / "work"
+        model = tmp_path / "weights"
+        model.write_bytes(b"first")
+        real_run = subprocess.run
+
+        def chart(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "src.pipeline.chart_song_cli" not in cmd:
+                return real_run(cmd, **kwargs)
+            part = Path(cmd[cmd.index("--work-dir") + 1])
+            package = part / "example.feedpak"
+            _create_sample_feedpak(package)
+            (part / "chart_report.json").write_text(
+                json.dumps({"feedpak": str(package)}), encoding="utf-8"
+            )
+            if removed:
+                model.unlink()
+            else:
+                model.write_bytes(b"other")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        with (
+            patch.object(chart_long_audio_mod.subprocess, "run", side_effect=chart),
+            pytest.raises(RuntimeError, match="inputs changed"),
+        ):
+            chart_long_audio_mod.chart_long_audio(
+                source, title="Example", work_dir=work, recipe_inputs=(model,)
+            )
+        manifest = json.loads((work / "long_audio_manifest.json").read_bytes())
+        assert manifest["parts"][0]["status"] == "failed"
+        assert manifest["parts"][0]["feedpak"] is None
+
     def test_musicxml_only_parts_are_verified_and_resumed(self, tmp_path: Path) -> None:
         source = _make_wav(tmp_path / "set.wav", duration_sec=2.0)
         work_dir = tmp_path / "work"

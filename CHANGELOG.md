@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Restore Studio history on reload, save named snapshots and preview fingering edits across selected repeats.
+- Preserve pickups and compound meter, compare exported timing and techniques with source events, and flag possible timing drift during review.
+- Check separator and transcription inputs before cache reuse. Add optional Stem Fission Large companion tracks and correct word alignment.
+- Verify recovered Studio output and improve cancellation, training recovery and validation memory use.
+- Update the review guides and refresh the Python and Studio dependency locks.
+
 - Share bass and guitar tuning calculations and reject invalid string indices before Studio export.
 - Require matching state and best checkpoint files when resuming Stage 1, AudioFret or MuScriptor LoRA training.
 

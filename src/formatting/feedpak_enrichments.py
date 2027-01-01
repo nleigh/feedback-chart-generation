@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from src.ml.lead_tab_refiner import STANDARD_OPEN_MIDI
+from src.formatting.meter import quarter_intervals, signature_pair
 
 _PC_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
@@ -68,23 +69,12 @@ def build_song_timeline_payload(
 
     tempos: list[dict[str, Any]] = []
     if len(clean_beats) >= 2:
-        ibis = [
-            clean_beats[i + 1]["time"] - clean_beats[i]["time"]
-            for i in range(len(clean_beats) - 1)
-            if clean_beats[i + 1]["time"] > clean_beats[i]["time"]
-        ]
-        valid_ibis = [d for d in ibis if 0.18 <= d <= 2.0]
-        if valid_ibis:
+        ibis = quarter_intervals([b["time"] for b in clean_beats], time_signatures)
+        if any(0.18 <= d <= 2.0 for d in ibis):
             win = 8
             last_bpm: float | None = None
-            for idx in range(0, len(clean_beats) - 1, 4):
-                seg = [
-                    clean_beats[j + 1]["time"] - clean_beats[j]["time"]
-                    for j in range(idx, min(len(clean_beats) - 1, idx + win))
-                    if 0.18
-                    <= (clean_beats[j + 1]["time"] - clean_beats[j]["time"])
-                    <= 2.0
-                ]
+            for idx in range(0, len(ibis), 4):
+                seg = [d for d in ibis[idx : idx + win] if 0.18 <= d <= 2.0]
                 if not seg:
                     continue
                 bpm = round(60.0 / float(np.median(seg)), 2)
@@ -97,8 +87,8 @@ def build_song_timeline_payload(
     ts_list: list[dict[str, Any]] = []
     if time_signatures:
         for ev in sorted(time_signatures, key=lambda x: float(x.get("time", 0.0))):
-            ts_pair = ev.get("ts")
-            if isinstance(ts_pair, (list, tuple)) and len(ts_pair) == 2:
+            ts_pair = signature_pair(ev)
+            if ts_pair is not None:
                 num, den = int(ts_pair[0]), int(ts_pair[1])
                 if num >= 1 and den >= 1:
                     t_ev = round(max(0.0, float(ev.get("time", 0.0))), 4)

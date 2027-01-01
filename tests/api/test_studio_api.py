@@ -50,6 +50,20 @@ class TestStudioAPI:
         assert loaded["title"] == "Sample Track"
         assert len(loaded["notes"]) == 9
 
+        snapshot = {
+            key: loaded[key]
+            for key in ("arrangement_id", "source_sha256", "open_midi", "capo", "notes")
+        }
+        url = f"/api/studio/charts/{cid}/validate-snapshot"
+        check = client.post(url, headers=headers, json=dict(snapshot, version=1))
+        assert check.status_code == 200 and check.json()["note_count"] == 9
+        changed = client.post(
+            url,
+            headers=headers,
+            json=dict(snapshot, version=1, source_sha256="0" * 64),
+        )
+        assert changed.status_code == 400
+
         stem_res = client.get(f"/api/studio/charts/{cid}/stems/guitar", headers=headers)
         assert stem_res.status_code == 200
         assert stem_res.content.startswith(b"RIFF")

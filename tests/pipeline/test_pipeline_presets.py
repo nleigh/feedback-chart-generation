@@ -47,6 +47,8 @@ def test_cli_explicit_flags_override_preset(
             "a.wav",
             "--preset",
             "full_band",
+            "--separator",
+            "stem_fission",
             "--drums",
             "off",
             "--qa-mode",
@@ -66,6 +68,7 @@ def test_cli_explicit_flags_override_preset(
     assert config.exporters == ("musicxml",)
     assert config.pitch_transcriber == "kong_stage1"
     assert config.stage1_checkpoint == checkpoint
+    assert config.separator == "stem_fission"
 
 
 def test_long_cli_child_inherits_preset_without_injected_overrides(

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from src.pipeline.stem_cache import file_digest
 from typing import Any
 
 from src.pipeline.stages.qa_policy import build_qa_diagnostics
 from src.pipeline.stages.state import SongState
+from src.utils.atomic_io import write_json_atomic
 
 
 def write_chart_report(state: SongState) -> dict[str, Any]:
@@ -104,6 +104,7 @@ def write_chart_report(state: SongState) -> dict[str, Any]:
         "vocal_octave_review": vocal_octave_review,
         "qa_mode": resolved_qa_mode,
         "rhythm_listening": rhythm_listening,
+        "timing_sync": state.timing_sync,
         "keyboard_chord_preview": keyboard_review,
         "frontier_qa_packet": str(frontier_packet_path)
         if frontier_packet_path
@@ -119,5 +120,5 @@ def write_chart_report(state: SongState) -> dict[str, Any]:
             name: str(path) for name, path in state.additional_artifacts.items()
         }
     report_path = work_dir / "chart_report.json"
-    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_json_atomic(report_path, summary)
     return summary

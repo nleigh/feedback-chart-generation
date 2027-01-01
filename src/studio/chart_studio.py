@@ -2,24 +2,20 @@
 
 from __future__ import annotations
 
-from src.models.technique_flags import expanded_techniques
-
-from src.packaging.publication import publish_feedpak
-
-from src.models.chord_events import flatten_chord_notes
-
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Any
 import zipfile
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, field_validator
 import yaml
 
 from src.formatting.chart_serializer import build_beat_grid, midi_to_note_name
+from src.formatting.meter import grid_meter
+from src.formatting.musicxml_report import inspect_musicxml
 from src.ml.chart_arrangement_enhancer import (
     export_musicxml,
     generate_dynamic_difficulty_levels,
@@ -33,174 +29,35 @@ from src.ml.lead_tab_refiner import (
     valid_guitar_positions,
     viterbi_decode_fretboard,
 )
-from src.ml.tab_note_utils import (
-    clip_note_bend,
-    serialize_feedback_arrangement_notes,
-    write_validated_feedpak,
-)
 from src.models.chart import CanonicalBendPoint
+from src.models.chord_events import flatten_chord_notes
+from src.models.note_events import clip_note_bend, note_dur, note_time
+from src.models.technique_flags import expanded_techniques
 from src.models.tuning import (
     BASS_STANDARD_OPEN_MIDI as BASS_STANDARD_OPEN_MIDI,
     STANDARD_OPEN_MIDI,
     base_open_midi,
     resolve_open_midi,
 )
+from src.packaging.feedpak_writer import (
+    serialize_feedback_arrangement_notes,
+    write_validated_feedpak,
+)
+from src.packaging.publication import publish_feedpak
 from src.security.safepath import safe_join
+from src.studio.musical_identity import recording_clock, revision
+from src.studio.pulse import export_pulse, pulse_preview
+from src.studio.repeat_voicing import repeat_voicing
+from src.studio.studio_models import (
+    StudioEditRequest as StudioEditRequest,
+    StudioExportRequest as StudioExportRequest,
+    StudioNote as StudioNote,
+    StudioQARequest as StudioQARequest,
+)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FEEDBACK_LIBRARY = Path.home() / ".local" / "share" / "feedback" / "library"
-
-
-class StudioNote(BaseModel):
-    """Canonical editable note representation inside the Collaborative Chart Studio."""
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "id": "n-0001",
-                "t": 48.125,
-                "d": 0.25,
-                "string": 3,
-                "fret": 7,
-                "midi": 62,
-                "noteName": "D4",
-                "layer": "lead_foreground",
-                "techniques": [],
-                "valid_positions": [[1, 17], [2, 12], [3, 7], [4, 3]],
-            }
-        }
-    )
-
-    id: str
-    t: float
-    d: float
-    string: int = Field(ge=0, le=5)
-    fret: int = Field(ge=0, le=24)
-    midi: int
-    noteName: str
-    layer: str = "lead_foreground"
-    techniques: list[str] = Field(default_factory=list)
-    slide_to_fret: int | None = None
-    bend_value: float | None = None
-    valid_positions: list[list[int]] = Field(default_factory=list)
-
-
-class StudioEditRequest(BaseModel):
-    """Collaborative musician edit request against a loaded studio chart."""
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "action": "propagate_fret_anchor",
-                "notes": [],
-                "open_midi": [40, 45, 50, 55, 59, 64],
-                "region_start": 66.0,
-                "region_end": 70.0,
-                "target_fret_center": 10.5,
-                "similarity_threshold": 0.78,
-            }
-        }
-    )
-
-    action: Literal[
-        "remove_notes",
-        "shift_octave",
-        "change_string_fret",
-        "naturalize_chords",
-        "set_layer",
-        "delete_layer",
-        "propagate_fret_anchor",
-        "propagate_loop_template",
-        "build_loop_intro",
-    ]
-    notes: list[dict[str, Any]]
-    open_midi: list[int] = Field(default_factory=lambda: list(STANDARD_OPEN_MIDI))
-    note_ids: list[str] = Field(default_factory=list)
-    region_start: float | None = None
-    region_end: float | None = None
-    delta_semitones: int = 12
-    target_string: int | None = Field(default=None, ge=0, le=5)
-    target_fret: int | None = Field(default=None, ge=0, le=24)
-    layer: Literal[
-        "lead_foreground",
-        "loop_accompaniment",
-        "loop_build_rhythm",
-        "loop_build_bass",
-        "vocal_to_guitar",
-    ] = "lead_foreground"
-    target_fret_center: float | None = Field(default=None, ge=0.0, le=22.0)
-    similarity_threshold: float = Field(default=0.78, ge=0.35, le=0.99)
-    max_fret: int = Field(default=22, ge=12, le=24)
-    allow_cluster_simplification: bool = False
-
-
-class StudioExportRequest(BaseModel):
-    """Validated .feedpak export and optional FeedBack library sync request."""
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "notes": [],
-                "beats": [{"time": 0.5, "measure": 1}],
-                "title": "Open Guitar Study",
-                "artist": "Example Artist",
-                "arrangement_name": "Lead / Solo Guitar (Studio Edited)",
-                "open_midi": [40, 45, 50, 55, 59, 64],
-                "capo": 0,
-                "include_loop_arrangement": False,
-                "sync_feedback": True,
-                "output_stem": "Example Artist - Open Guitar Study (Studio)",
-            }
-        }
-    )
-
-    source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-    notes: list[dict[str, Any]]
-    beats: list[dict[str, Any]] = Field(default_factory=list)
-    title: str | None = None
-    artist: str | None = None
-    arrangement_id: str = "lead"
-    arrangement_name: str = "Lead / Solo Guitar (Studio)"
-    open_midi: list[int] = Field(default_factory=lambda: list(STANDARD_OPEN_MIDI))
-    capo: int = Field(default=0, ge=0, le=12)
-    include_loop_arrangement: bool = False
-    sync_feedback: bool = False
-    output_stem: str | None = None
-    qa_mode: Literal["none", "local", "frontier", "both"] = "none"
-
-
-class StudioQARequest(BaseModel):
-    """Request to audit a loaded studio chart for Stage 8-9 Local/Frontier/Both QA."""
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "qa_mode": "both",
-                "notes": [],
-                "open_midi": [40, 45, 50, 55, 59, 64],
-                "title": "Open Guitar Study",
-                "artist": "Example Artist",
-            }
-        }
-    )
-
-    qa_mode: Literal["none", "local", "frontier", "both"] = "both"
-    notes: list[dict[str, Any]] = Field(default_factory=list)
-    open_midi: list[int] = Field(
-        default_factory=lambda: list(STANDARD_OPEN_MIDI), min_length=4, max_length=6
-    )
-    region_start: float | None = Field(default=None, allow_inf_nan=False)
-    region_end: float | None = Field(default=None, allow_inf_nan=False)
-    title: str = "Studio Chart"
-    artist: str = "Unknown Artist"
-
-    @field_validator("open_midi")
-    @classmethod
-    def validate_tuning(cls, tuning: list[int]) -> list[int]:
-        """Require one pitch per bass or guitar string."""
-        if len(tuning) not in (4, 6):
-            raise ValueError("Expected four or six strings")
-        return tuning
 
 
 def build_studio_qa_plan(request: StudioQARequest) -> dict[str, Any]:
@@ -451,6 +308,37 @@ def _normalize_studio_notes(
     return normalized
 
 
+def _source_tuning(
+    arr_data: dict[str, Any], chosen_arr: dict[str, Any]
+) -> tuple[list[int], int, list[int]]:
+    tuning = arr_data.get("tuning") or chosen_arr.get("tuning")
+    capo = int(arr_data.get("capo", chosen_arr.get("capo", 0)))
+    offsets, opened = resolve_open_midi(
+        tuning if isinstance(tuning, list) else None,
+        capo,
+        is_bass=chosen_arr.get("type") == "bass",
+    )
+    return offsets, capo, opened
+
+
+def _meter_map(
+    beats: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    part: dict[str, Any],
+    read: Callable[[str], bytes],
+) -> dict[str, Any]:
+    if len(beats) < 2:
+        return {}
+    timeline = manifest.get("song_timeline")
+    signatures = json.loads(read(timeline)).get("time_signatures") if timeline else None
+    if notation := part.get("notation"):
+        measures = json.loads(read(notation)).get("measures", [])
+        signatures = [
+            {"time": m.get("t", 0), "ts": m["ts"]} for m in measures if m.get("ts")
+        ] or signatures
+    return grid_meter(beats, signatures)
+
+
 def load_studio_chart(
     chart_id: str,
     search_roots: list[Path],
@@ -481,23 +369,30 @@ def load_studio_chart(
         arr_file = str(chosen_arr["file"])
         arr_data = json.loads(zf.read(arr_file).decode("utf-8"))
 
-    raw_tuning = arr_data.get("tuning") or chosen_arr.get("tuning")
-    is_bass = str(chosen_arr.get("type") or "") == "bass" or (
-        chosen_arr.get("id") == "bass"
-        and isinstance(raw_tuning, list)
-        and len(raw_tuning) == 4
+        clock = recording_clock(zf, manifest)
+        beats = list(arr_data.get("beats") or [])
+        meter = _meter_map(beats, manifest, chosen_arr, zf.read)
+    tuning_offsets, capo, open_midi = _source_tuning(arr_data, chosen_arr)
+    wire = flatten_chord_notes(arr_data)
+    notes = _normalize_studio_notes(wire, open_midi)
+    identity = revision(
+        clock,
+        str(chosen_arr.get("id") or "lead"),
+        str(chosen_arr.get("type") or "lead"),
+        open_midi,
+        capo,
+        arr_data.get("sections") or [],
+        notes,
+        wire,
+        saved=arr_data.get("studioLineage"),
     )
-    capo = int(arr_data.get("capo", chosen_arr.get("capo", 0)))
-    tuning_offsets, open_midi = resolve_open_midi(
-        raw_tuning if isinstance(raw_tuning, list) else None, capo, is_bass=is_bass
-    )
-    notes = _normalize_studio_notes(flatten_chord_notes(arr_data), open_midi)
-    beats = list(arr_data.get("beats") or [])
     duration = float(manifest.get("duration") or 0.0)
     if duration <= 0.0 and notes:
         duration = round(max(n["t"] + n["d"] for n in notes) + 2.0, 2)
     if not beats and duration > 0.0:
         beats = build_beat_grid([], bpm=120.0, duration=duration, beats_per_measure=4)
+        if len(beats) > 1:
+            meter = grid_meter(beats)
 
     anchors = generate_fret_hand_anchors(notes)
     chord_templates, shapes = detect_chord_shapes(notes, open_midi=open_midi)
@@ -519,6 +414,9 @@ def load_studio_chart(
     return {
         "chart_id": chart_id,
         "source_sha256": source_sha256,
+        "musical_identity": identity,
+        "meter_map": meter,
+        "pulse": pulse_preview(arr_data.get("beats") or [], arr_data, manifest),
         "filename": pak.name,
         "title": str(manifest.get("title") or pak.stem),
         "artist": str(manifest.get("artist") or "Unknown Artist"),
@@ -579,8 +477,9 @@ def _selected_indices(
     region_end: float | None,
 ) -> set[int]:
     if note_ids:
-        selected = {i for i, n in enumerate(notes) if n["id"] in set(note_ids)}
-        if len(selected) != len(set(note_ids)):
+        requested = set(note_ids)
+        selected = {i for i, n in enumerate(notes) if n["id"] in requested}
+        if len(selected) != len(requested):
             return set()
         return selected
     if region_start is None or region_end is None:
@@ -676,7 +575,12 @@ def _validated_export_notes(
     return clean
 
 
-def apply_studio_edit(request: StudioEditRequest) -> dict[str, Any]:
+def apply_studio_edit(
+    request: StudioEditRequest,
+    *,
+    chart_id: str | None = None,
+    search_roots: list[Path] | None = None,
+) -> dict[str, Any]:
     """Execute one collaborative musician edit and return sanitized chart + diff summary."""
     open_midi = list(request.open_midi)
     if len(open_midi) not in (4, 6):
@@ -791,6 +695,22 @@ def apply_studio_edit(request: StudioEditRequest) -> dict[str, Any]:
         summary["idiomatic_revoiced"] = rep["idiomatic_revoiced"]
         summary["simplified_clusters"] = len(rep["simplified_clusters"])
         summary["pending_cluster_reviews"] = len(rep.get("pending_cluster_reviews", []))
+
+    elif request.action == "repeat_voicing":
+        if not chart_id or not search_roots or not request.source_sha256:
+            raise ValueError("Open a saved chart to compare repeat voicings.")
+        chart = load_studio_chart(
+            chart_id, search_roots, arrangement_id=request.arrangement_id
+        )
+        if chart["source_sha256"] != request.source_sha256:
+            raise ValueError("Source chart changed. Open the original version.")
+        if chart["open_midi"] != open_midi:
+            raise ValueError("Tuning changed. Open the original version.")
+        if request.notes != notes:
+            raise ValueError("Repeat preview requires normalized Studio notes.")
+        summary.update(repeat_voicing(request, notes, selected, chart["sections"]))
+        if not request.repeat_ids:
+            return {"notes": notes, "summary": summary}
 
     elif request.action == "propagate_fret_anchor":
         if (
@@ -951,7 +871,7 @@ def apply_studio_edit(request: StudioEditRequest) -> dict[str, Any]:
             if not old:
                 continue
             if (
-                request.action == "propagate_fret_anchor"
+                request.action in {"propagate_fret_anchor", "repeat_voicing"}
                 and int(open_midi[note["string"]]) + note["fret"] != old["midi"]
             ):
                 raise ValueError("Propagation changed pitch")
@@ -1013,7 +933,16 @@ def _serialize_arrangement_notes(
     notes: list[dict[str, Any]],
     open_midi: list[int] | tuple[int, ...],
 ) -> list[dict[str, Any]]:
-    return serialize_feedback_arrangement_notes(notes, open_midi, include_layer=True)
+    rows = serialize_feedback_arrangement_notes(notes, open_midi, include_layer=True)
+    for row, note in zip(rows, notes, strict=True):
+        if (row["t"], row["string"], row["fret"]) != (
+            note["t"],
+            note["string"],
+            note["fret"],
+        ):
+            raise ValueError("Cannot identify serialized event")
+        row["id"] = note["id"]
+    return rows
 
 
 def export_studio_feedpak(
@@ -1030,17 +959,21 @@ def export_studio_feedpak(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with src_pak.open("rb") as stream, zipfile.ZipFile(stream) as src_zf:
-        if request.source_sha256:
-            stream.seek(0)
-            if (
-                hashlib.file_digest(stream, "sha256").hexdigest()
-                != request.source_sha256
-            ):
-                raise ValueError("Source chart changed. Reload before exporting.")
+        stream.seek(0)
+        source_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if request.source_sha256 and request.source_sha256 != source_digest:
+            raise ValueError("Source chart changed. Reload before exporting.")
+        if (
+            request.event_parents or request.pulse_choice
+        ) and not request.source_sha256:
+            raise ValueError(
+                "Event parents and pulse choices require the source digest"
+            )
         orig_manifest = (
             yaml.safe_load(src_zf.read("manifest.yaml").decode("utf-8")) or {}
         )
         descriptors = orig_manifest.get("arrangements") or []
+        clock = recording_clock(src_zf, orig_manifest)
         original_files = {
             part["file"]
             for part in descriptors
@@ -1090,7 +1023,22 @@ def export_studio_feedpak(
     target_arr_file = str(
         (matched_orig_arr or {}).get("file") or f"arrangements/{target_arr_id}.json"
     )
-    expected_strings = 4 if target_arr_type == "bass" else 6
+    original_payload = json.loads(preserved_arr_payloads[target_arr_file])
+    _, original_capo, original_open = _source_tuning(original_payload, matched_orig_arr)
+    original_wire = flatten_chord_notes(original_payload)
+    original_notes = _normalize_studio_notes(original_wire, original_open)
+    prior = revision(
+        clock,
+        target_arr_id,
+        str(matched_orig_arr.get("type") or "lead"),
+        original_open,
+        original_capo,
+        original_payload.get("sections") or [],
+        original_notes,
+        original_wire,
+        saved=original_payload.get("studioLineage"),
+    )
+    expected_strings = len(original_open)
     base_open = base_open_midi(expected_strings)
     open_midi = (
         list(request.open_midi)
@@ -1101,7 +1049,11 @@ def export_studio_feedpak(
         pitch - base - request.capo
         for pitch, base in zip(open_midi, base_open, strict=True)
     ]
-    clean_notes = _validated_export_notes(request.notes, open_midi)
+    submitted = [
+        note if note.get("id") else dict(note, id=f"new-{prior['revision_id']}-{index}")
+        for index, note in enumerate(request.notes)
+    ]
+    clean_notes = _validated_export_notes(submitted, open_midi)
 
     title = str(request.title or orig_manifest.get("title") or src_pak.stem)
     artist = str(request.artist or orig_manifest.get("artist") or "Unknown Artist")
@@ -1109,7 +1061,7 @@ def export_studio_feedpak(
     if duration <= 0.0 and clean_notes:
         duration = round(max(n["t"] + n["d"] for n in clean_notes) + 2.0, 2)
 
-    beats = list(request.beats)
+    beats = list(request.beats or original_payload.get("beats") or [])
     if not beats and duration > 0.0:
         beats = build_beat_grid([], bpm=120.0, duration=duration, beats_per_measure=4)
 
@@ -1128,7 +1080,9 @@ def export_studio_feedpak(
         lead_notes = clean_notes
 
     lead_templates, lead_shapes = detect_chord_shapes(lead_notes, open_midi=open_midi)
-    lead_sections = segment_song_sections(
+    lead_sections = list(
+        original_payload.get("sections") or []
+    ) or segment_song_sections(
         lead_notes, beats=beats, duration=duration, open_midi=open_midi
     )
     lead_levels = generate_dynamic_difficulty_levels(
@@ -1147,7 +1101,35 @@ def export_studio_feedpak(
         "chord_templates": lead_templates,
         "shapes": lead_shapes,
     }
-    original_payload = json.loads(preserved_arr_payloads[target_arr_file])
+    original_by_id = {
+        n["id"]: (n, row) for n, row in zip(original_notes, original_wire, strict=True)
+    }
+    if open_midi == original_open:
+        for i, (note, row) in enumerate(
+            zip(lead_notes, lead_payload["notes"], strict=True)
+        ):
+            source = original_by_id.get(note["id"])
+            if source and source[0] == note:
+                raw = source[1]
+                if (
+                    note_time(raw) == row["t"]
+                    and note_dur(raw) == row["sus"]
+                    and raw.get("noteName") == row["noteName"]
+                ):
+                    lead_payload["notes"][i] = dict(raw, id=note["id"])
+                else:
+                    for field in ("source", "uncertainty", "sourceMidi", "sourcePart"):
+                        if field in raw:
+                            row[field] = raw[field]
+    export_pulse(
+        request.pulse_choice, beats, original_payload, orig_manifest, lead_payload
+    )
+    meter = _meter_map(beats, orig_manifest, matched_orig_arr, stem_blobs.__getitem__)
+    if "studioPulse" in lead_payload and meter:
+        lead_payload["studioPulse"] = {
+            **lead_payload["studioPulse"],
+            "time_signature_events": meter["time_signature_events"],
+        }
     if "tones" in original_payload:
         lead_payload["tones"] = original_payload["tones"]
 
@@ -1168,16 +1150,18 @@ def export_studio_feedpak(
             lead_notes,
             beats,
             open_midi,
-            instrument="bass" if target_arr_type == "bass" else "guitar",
-            clef="F4" if target_arr_type == "bass" else "G2",
+            instrument="bass" if expected_strings == 4 else "guitar",
+            clef="F4" if expected_strings == 4 else "G2",
             label=request.arrangement_name,
             capo=int(request.capo),
             tuning_offsets=tuning_offsets,
+            time_signatures=meter.get("time_signature_events"),
         )
         stem_blobs[member] = json.dumps(staff).encode()
     if matched_orig_arr is not None and "tones" in matched_orig_arr:
         edited_entry["tones"] = matched_orig_arr["tones"]
     arrangements_manifest: list[dict[str, Any]] = [edited_entry]
+    approved = {target_arr_id: lead_payload}
     extra_arrangements: dict[str, dict[str, Any]] = {}
     used_ids: set[str] = {target_arr_id.casefold()}
     used_names: set[str] = {request.arrangement_name.casefold()}
@@ -1237,6 +1221,7 @@ def export_studio_feedpak(
                     "capo": int(request.capo),
                 }
             )
+            approved[loop_id] = extra_arrangements[loop_file]
             used_ids.add(loop_id.casefold())
             used_names.add(loop_name.casefold())
             used_files.add(loop_file)
@@ -1265,6 +1250,35 @@ def export_studio_feedpak(
         used_names.add(orig_name.casefold())
         used_files.add(orig_file)
 
+    if request.event_parents.keys() - {n["id"] for n in clean_notes}:
+        raise ValueError("Missing child event")
+    for part_id, payload in approved.items():
+        descriptor = next(a for a in arrangements_manifest if a["id"] == part_id)
+        published = flatten_chord_notes(payload)
+        local = _normalize_studio_notes(published, open_midi)
+        links = {
+            n["id"]: request.event_parents[n["id"]]
+            for n in local
+            if n["id"] in request.event_parents
+        }
+        if part_id != target_arr_id:
+            for n in local:
+                if n["id"] in prior["events"]:
+                    links.setdefault(n["id"], [n["id"]])
+        payload["studioLineage"] = revision(
+            clock,
+            part_id,
+            str(descriptor.get("type") or "lead"),
+            open_midi,
+            request.capo,
+            payload["sections"],
+            local,
+            published,
+            prior=prior,
+            parent_artifact=source_digest,
+            parents=links,
+        )
+
     new_manifest = dict(orig_manifest)
     new_manifest["title"] = title
     new_manifest["artist"] = artist
@@ -1278,7 +1292,18 @@ def export_studio_feedpak(
     raw_stem = request.output_stem or f"{artist} - {title} (Studio)"
     safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_stem).strip(" .") or "studio-chart"
     dest_path = Path(safe_join(str(out_dir), f"{safe_name}.feedpak"))
-    tab_exports = export_studio_tab_formats(request)
+    tab_exports = export_studio_tab_formats(
+        request.model_copy(
+            update={
+                "notes": flatten_chord_notes(lead_payload),
+                "title": title,
+                "artist": artist,
+                "beats": beats,
+                "open_midi": open_midi,
+            }
+        ),
+        meter_map=meter,
+    )
 
     dest_path = write_validated_feedpak(
         dest_path,
@@ -1321,13 +1346,22 @@ def export_studio_feedpak(
         "section_count": len(lead_sections),
         "dd_level_count": len(lead_levels),
         "musicxml": tab_exports["musicxml"],
+        "musicxml_report": tab_exports["musicxml_report"],
+        "revision_ids": {
+            key: part["studioLineage"]["revision_id"] for key, part in approved.items()
+        },
+        "identity_losses": {
+            key: part["studioLineage"]["losses"] for key, part in approved.items()
+        },
         "bytes": dest_path.stat().st_size,
     }
 
 
 def export_studio_tab_formats(
     request: StudioExportRequest,
-) -> dict[str, str]:
+    *,
+    meter_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Export an edited studio chart to Guitar Tab MusicXML."""
     open_midi = (
         list(request.open_midi)
@@ -1340,11 +1374,15 @@ def export_studio_tab_formats(
     musicxml = export_musicxml(
         clean_notes,
         request.beats,
+        meter_map=meter_map,
         title=title,
         artist=artist,
         open_midi=open_midi,
     )
+    report = inspect_musicxml(musicxml, clean_notes, open_midi)
+    report["interchange"]["parts"][0]["name"] = request.arrangement_name
     return {
         "musicxml": musicxml,
+        "musicxml_report": report,
         "import_helper": import_and_align_external_tab.__name__,
     }

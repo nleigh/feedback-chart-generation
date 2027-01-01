@@ -23,6 +23,7 @@ MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_COVER_BYTES = 16 * 1024 * 1024
 MAX_COVER_DIMENSION = 8192
 MAX_DURATION = 2 * 60 * 60.0
+_MANIFEST_NAMES = ("manifest.yaml", "manifest.json")
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -97,6 +98,31 @@ def read_archive_json_list(archive: ZipFile, name: str) -> list[Any]:
     return result
 
 
+def read_feedpak_manifest(archive: ZipFile) -> dict[str, Any]:
+    """Read a bounded manifest, requiring matching content for dual exports."""
+    names = archive.namelist()
+    folded = [name.casefold() for name in names]
+    for name in _MANIFEST_NAMES:
+        if folded.count(name) > 1:
+            raise ValueError(f"Duplicate package member: {name}")
+    manifests = [name for name in _MANIFEST_NAMES if name in names]
+    if not manifests:
+        raise ValueError("Missing manifest file")
+    manifest = read_archive_document(archive, manifests[0])
+    canonical_manifest = json.dumps(manifest, sort_keys=True, allow_nan=False)
+    if (
+        len(manifests) == 2
+        and json.dumps(
+            read_archive_document(archive, manifests[1]),
+            sort_keys=True,
+            allow_nan=False,
+        )
+        != canonical_manifest
+    ):
+        raise ValueError("YAML/JSON manifests disagree")
+    return manifest
+
+
 def read_feedpak_notes(
     path: str | Path | ZipFile,
     arrangement: str | None = "lead",
@@ -116,9 +142,7 @@ def read_feedpak_notes(
             return read_feedpak_notes(archive, arrangement, validate=validate)
     if validate:
         validate_package(path)
-    manifest = read_archive_document(
-        path, "manifest.yaml" if "manifest.yaml" in path.namelist() else "manifest.json"
-    )
+    manifest = read_feedpak_manifest(path)
     entries = [
         entry
         for entry in manifest.get("arrangements", [])
@@ -621,21 +645,7 @@ def validate_package(archive: ZipFile) -> None:
             str(parent).casefold() in folded for parent in PurePosixPath(name).parents
         ):
             raise ValueError("Package member is also a parent directory")
-    manifests = [name for name in ("manifest.yaml", "manifest.json") if name in names]
-    if not manifests:
-        raise ValueError("Missing manifest file")
-    manifest = read_archive_document(archive, manifests[0])
-    canonical_manifest = json.dumps(manifest, sort_keys=True, allow_nan=False)
-    if (
-        len(manifests) == 2
-        and json.dumps(
-            read_archive_document(archive, manifests[1]),
-            sort_keys=True,
-            allow_nan=False,
-        )
-        != canonical_manifest
-    ):
-        raise ValueError("YAML/JSON manifests disagree")
+    manifest = read_feedpak_manifest(archive)
     if manifest.get("format_version") == "2.0" and "feedpak_version" not in manifest:
         parsed = FeedPakManifest.model_validate(manifest)
         if errors := parsed.publication_errors():
@@ -651,7 +661,7 @@ def validate_package(archive: ZipFile) -> None:
     duration = _number(manifest.get("duration"), "Song duration")
     if duration == 0:
         raise ValueError("Song duration must be positive")
-    referenced: set[str] = set(manifests)
+    referenced = names.intersection(_MANIFEST_NAMES)
     drum_tab_refs: set[str] = set()
     for group in ("arrangements", "stems"):
         entries = manifest.get(group)

@@ -8,6 +8,12 @@ Active priorities and open qualification gates are tracked in `ROADMAP.md`, with
 
 Prioritize improvements that transfer across songs and recordings. Base shared defaults on observable audio and arrangement evidence, keep song-specific edits with their chart, and verify transfer on unseen recordings before changing defaults.
 
+## Public contributions
+
+- Accept local recordings supplied with permission. Keep private libraries, media acquisition tools, workstation launchers, API credentials, model weights, lyrics and real chart data out of the repository and release archives. Use small synthetic fixtures for regressions.
+- For a sync, compare the committed snapshots with `scripts/compare_shared.py`, review new modules separately and preserve public command names, dependency profiles and consent defaults. Stage the intended files before running `python scripts/check_public_scope.py` so new files are checked.
+- Run `python scripts/check_distribution.py` and `python scripts/ci_check.py --full` for packaging changes. Verify a clean core install separately from the development environment. Document any hardware, service or playback checks that remain open.
+
 ## Dev Environment & Path Resolution
 
 - **Python**: 3.11.15 — use `.venv\Scripts\python.exe` on Windows (`.venv/bin/python` on POSIX) for the main pipeline, `BS-Roformer-SW`, `MuScriptor`, `YourMT3+`, DSP refiner, and tests. For TART inference/fine-tuning inside `scratch/tart-trial/env`, **always set `USE_TF=0`** to prevent Keras 3 / `transformers` import collisions.
@@ -37,8 +43,11 @@ Prioritize improvements that transfer across songs and recordings. Base shared d
 
 ## Specialist Architecture & Export Invariants (V10)
 
-- **3-Phase GPU Serialization**: Never overlap PyTorch (`BS-Roformer-SW`, `MuScriptor`, `YourMT3+`, `TART`) with `llama-server` (`Gemma 4 12B`) or `NInfer` (`Qwen 27B`). Release VRAM after Phase A (`gc.collect(); torch.cuda.empty_cache()`, `unload_yourmt3_model()`), and stop native/container LLM servers in `finally` blocks.
-- **Chart review** — Honour the requested mode. If unspecified, ask whether to use session review, local QA, an explicit API provider, both local and Frontier, or skip QA. Use [Frontier chart review](skills/frontier-chart-review/SKILL.md) for in-session reviews. Never send chart data to an API without an explicit choice. Keep the packet pending until reviewed.
+- **GPU scheduling**. Acquire the shared GPU lock before inference. Run transcription, local review and any second opinion sequentially. Release models and VRAM between phases. Stop only processes started by the current run and await shutdown before releasing the lock. Keep [Stem Fission Large](docs/stem-fission.md) opt-in and isolated from the main environment.
+- **Chart review**. When asked to review a chart, use [Frontier chart review](skills/frontier-chart-review/SKILL.md) in the current session by default. Honour local-only, combined and skip-review choices. Preserve the CLI defaults. External submission requires an explicitly selected provider. Leave a generated packet pending until a reviewer compares the recording and the chart and [records a receipt](docs/frontier-review.md) for the final bytes.
+- **Listening checks**. Confirm the recording version, count-in, tuning and arrangement. Compare attacks against the mix and available stems at the start, middle, end and around cuts. Check repicks against swells, preserve held notes through handoffs and verify the return to a quiet part. Treat timing reports as leads for listening. Report missing evidence and playtesting separately.
+- **Studio recovery**. Preserve drafts and undo/redo on reload. Validate owner, source, arrangement and tuning before restoring a snapshot. Preview repeat edits and apply only the selected matches. Reconnect to existing jobs by submission ID. Verify recovered outputs and keep incomplete attempts separate.
+- **Training and reuse**. Keep evaluation identities out of training, respect frozen splits and mask unknown labels. Verify audio, model, runtime and output identities before reusing a result. Resume only matching checkpoints with the required optimiser and random state. See [training](docs/training.md).
 - **Experimental V10 Defaults**: `BS-Roformer-SW` → `lead_rhythm_separator.py` (`auto`) → fine-tuned Kong Stage-1 (`onset=0.21, frame=0.14`, `onset_shift_sec=0.0`) + WiSE-FT `alpha=0.70` `AudioFret` (never promote unblended `alpha=1.00`) + role-aware `MuScriptor-Large v3_1200` LoRA corroborator (`YourMT3+` fallback) → `lead_tab_refiner.py` + `NeuralGuitarTechniqueHead`. Verify SHA-256 audio/weight/MIDI cache digests before reusing cached outputs.
 - **Long Audio (>10 min)**: Always route `>10 min` recordings through `scripts/chart_long_audio.py` (`feedback-chart-generation chart-long`), never directly into `scripts/chart_song.py`.
 - **Training Guardrails**: Enforce the 2D CQT lag gate (`|lag| <= 35 ms`, `z >= 2.2`), mask Rhythm-only notes (`mask_roll = 0`), train Kong CRNN in FP32+TF32 (never `bf16` AMP on BiGRUs), and train `hFT-Transformer` with `gradient_checkpointing=True, chunk_microbatch=4, bf16, lr <= 2.5e-5`.
@@ -48,3 +57,4 @@ Prioritize improvements that transfer across songs and recordings. Base shared d
   - Consumers of FeedPak arrangements must call `flatten_chord_notes()` (`src/models/chord_events.py`). Always emit 1-indexed `"beats"` (`build_beat_grid()`) and `"noteName"`.
   - Finalize playable sustains and bend curves (`bnv`) once before shared export, clamp short sustains against subsequent same-string attacks in `serialize_feedback_arrangement_notes()`, and write `.feedpak` archives via `_NoAliasSafeDumper` + `validate_package()` (`MAX_DOCUMENT_BYTES = 64 MiB`).
   - Keep legacy `GuitarTabCRNN` (`src/models/crnn_contract.py`) intact.
+  - Preserve pickups and compound meters. Reopen exports and check attack, release, bend and slide changes in GP5 and MusicXML conversion reports. Keep the editable FeedPak and distinguish format validation from musical review.

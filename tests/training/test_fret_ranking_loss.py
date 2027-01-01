@@ -77,6 +77,43 @@ class TestRankingTrainingIntegration:
         baseline = trainer.CRNNLightningModule(compile_model=False)
         assert model.state_dict().keys() == baseline.state_dict().keys()
 
+    def test_focal_bce_preserves_class_weight_and_checkpoint_identity(self, model):
+        focused = trainer.CRNNLightningModule(compile_model=False, focal_gamma=2)
+        logits = torch.tensor([-2.0, 0.0, 2.0], requires_grad=True)
+        labels = torch.tensor([0.0, 1.0, 1.0])
+        raw = nn.functional.binary_cross_entropy_with_logits(
+            logits, labels, pos_weight=model.positive_weight, reduction="none"
+        )
+        expected = ((logits.sigmoid() - labels).square() * raw).mean()
+        assert torch.allclose(focused._fret_objective(logits, labels), expected)
+        loss = focused._auxiliary_loss(logits, labels)
+        assert torch.allclose(loss, expected)
+        loss.backward()
+        assert torch.isfinite(logits.grad).all()
+        assert focused.state_dict().keys() == model.state_dict().keys()
+        with pytest.raises(ValueError, match="focal gamma"):
+            focused.on_load_checkpoint({})
+
+    @pytest.mark.parametrize("gamma", [True, -1, float("nan"), float("inf")])
+    def test_invalid_gamma(self, gamma):
+        with pytest.raises(ValueError, match="Focal gamma"):
+            trainer.CRNNLightningModule(focal_gamma=gamma)
+
+    def test_cli_focal_override_can_disable_config(self, monkeypatch, tmp_path):
+        from unittest.mock import Mock
+        from src.training.trainers.crnn import main
+
+        config = tmp_path / "training.yaml"
+        config.write_text("training:\n  focal_gamma: 2\n")
+        args = ["train", "--config", str(config), "--h5-path", "data.h5"]
+        runner = Mock()
+        monkeypatch.setattr("sys.argv", args)
+        main(runner=runner)
+        assert runner.call_args.kwargs["focal_gamma"] == 2
+        monkeypatch.setattr("sys.argv", [*args, "--focal-gamma", "0"])
+        main(runner=runner)
+        assert runner.call_args.kwargs["focal_gamma"] == 0
+
     @pytest.mark.parametrize("weight", [True, -1, float("nan"), float("inf")])
     def test_invalid_weight(self, weight):
         with pytest.raises(ValueError, match="ranking weight"):

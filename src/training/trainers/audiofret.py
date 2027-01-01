@@ -12,9 +12,20 @@ import random
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from src.training.random_state import (
+    capture_training_rng as capture_audiofret_rng,
+    restore_training_rng as restore_audiofret_rng,
+)
+from src.training.corpus_schema import sha256
+from src.training.epoch_checkpoint import (
+    BestCheckpoint,
+    load_resume_state,
+    fitting_identity,
+)
 import numpy as np
 import soundfile as sf
 import torch
@@ -333,6 +344,50 @@ def apply_synthetic_capo_augmentation(
     return shifted, syn_capo
 
 
+def _integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _tab_position(note: dict[str, Any]) -> tuple[int, int]:
+    string, fret = note["string"], note["fret"]
+    if (
+        not _integer(string)
+        or not 1 <= string <= 6
+        or not _integer(fret)
+        or not 0 <= fret <= 24
+    ):
+        raise ValueError("Invalid AudioFret string or fret")
+    return string, fret
+
+
+def audiofret_labels(
+    ann: dict[str, Any],
+) -> tuple[list[dict[str, Any]], tuple[int, ...], tuple[int, ...]]:
+    """Validate the source convention and return one-based high-to-low targets."""
+    version = ann.get("version")
+    if version is not None and (not _integer(version) or version != 1):
+        raise ValueError("Unsupported AudioFret annotation version")
+    capo = ann.get("capo", 0)
+    if not _integer(capo) or not 0 <= capo <= 24:
+        raise ValueError("Invalid AudioFret capo")
+    effective = tuple(reversed(ann.get("effective_open_midi", [])))
+    tuning = tuple(ann.get("tuning_high_to_low") or (p - capo for p in effective))
+    opens = tuple(p + capo for p in tuning)
+    if len(opens) != 6 or (effective and opens != effective):
+        raise ValueError("Inconsistent AudioFret tuning and capo")
+    targets = []
+    for note in ann["lead_notes"]:
+        if version == 1:
+            if not _integer(note["string"]):
+                raise ValueError("Invalid AudioFret string index")
+            note = {**note, "string": 6 - note["string"]}
+        string, fret = _tab_position(note)
+        if opens[string - 1] + fret != note["pitch"]:
+            raise ValueError("AudioFret pitch disagrees with string and fret")
+        targets.append(note)
+    return targets, tuning, opens
+
+
 def _build_note_tokens(
     notes: list[dict[str, Any]], pitch_shift: int = 0
 ) -> tuple[list[str], list[str]]:
@@ -351,8 +406,7 @@ def _build_note_tokens(
         if note.get("string") is None or note.get("fret") is None:
             dec_tokens.extend(["<pad>", "<pad>"])
             continue
-        s = max(1, min(6, int(note["string"])))
-        f = max(0, min(24, int(note["fret"])))
+        s, f = _tab_position(note)
         dec_tokens.extend([f"TAB<{s},{f}>", f"TIME_SHIFT<{token_dur}>"])
     return enc_tokens, dec_tokens
 
@@ -384,8 +438,9 @@ def _feature_digest(path: Path) -> str:
 
 def _save_features(payload: dict[str, Any], path: Path, identity: str) -> None:
     _torch_save_atomic(payload, path)
-    path.with_suffix(path.suffix + ".receipt").write_text(
-        json.dumps({"key": identity, "sha256": _feature_digest(path)}), encoding="utf8"
+    _write_json_atomic(
+        path.with_suffix(path.suffix + ".receipt"),
+        {"key": identity, "sha256": _feature_digest(path)},
     )
 
 
@@ -401,6 +456,26 @@ def _load_features(path: Path, identity: str) -> dict[str, Any]:
         return torch.load(stream, map_location="cpu", weights_only=False)
 
 
+def song_input_digests(
+    row: dict[str, Any], external_midi_dir: Path | None, validate_detector_inputs: bool
+) -> dict[str, str | None]:
+    """Bind both stems, labels and only the MIDI view used by this split."""
+    inputs: dict[str, str | None] = {
+        key: sha256(Path(row[key]))
+        for key in ("annotations", "guitar_16k", "guitar_22k")
+    }
+    inputs["midi"] = None
+    if external_midi_dir is not None and (
+        row["split"] == "train" or validate_detector_inputs
+    ):
+        midi = external_midi_dir / f"{row['song_id']}.mid"
+        if midi.is_file():
+            if not midi.stat().st_size:
+                raise ValueError(f"Empty external MIDI for {row['song_id']}")
+            inputs["midi"] = sha256(midi)
+    return inputs
+
+
 def _extract_song_mel_cache(
     records: list[dict[str, Any]],
     audio_config: Any,
@@ -412,6 +487,8 @@ def _extract_song_mel_cache(
     preserve_detector_context: bool = False,
     analysis_min_duration: float = 0.0,
     song_cache_dir: Path | None = None,
+    expected_sources: dict[str, dict[str, str | None]] | None = None,
+    expected_stage1_sha256: str | None = None,
     device: str = "cuda",
 ) -> list[dict[str, Any]]:
     """Pre-extract float16 mel patches for GT, Stage-1 (Kong/hFT), and external MIDI views."""
@@ -436,6 +513,8 @@ def _extract_song_mel_cache(
         ck = torch.load(str(stage1_ckpt), map_location="cpu", weights_only=False)
         s1_arch = detect_stage1_arch(ck)
         s1_model, _ = build_stage1_model(s1_arch, stage1_ckpt)
+        if expected_stage1_sha256 and sha256(stage1_ckpt) != expected_stage1_sha256:
+            raise ValueError("Stage-1 weights changed while loading")
         s1_model.to(device).eval()
         th = stage1_thresholds or {}
         pp = RegressionPostProcessor(
@@ -460,7 +539,18 @@ def _extract_song_mel_cache(
     song_caches: list[dict[str, Any]] = []
     infer_bs = 2 if s1_arch == "hft_transformer" else 8
     use_bf16 = bool(s1_arch == "hft_transformer" and str(device).startswith("cuda"))
+
+    def verify_song(row: dict[str, Any]) -> None:
+        if (
+            expected_sources is not None
+            and song_input_digests(row, external_midi_dir, validate_detector_inputs)
+            != expected_sources[row["song_id"]]
+        ):
+            raise ValueError(f"AudioFret inputs changed for {row['song_id']}")
+
     for idx, rec in enumerate(records):
+        verify_song(rec)
+
         song_cache_path = (
             song_cache_dir / f"{rec['song_id']}.pt" if song_cache_dir else None
         )
@@ -482,9 +572,7 @@ def _extract_song_mel_cache(
         if wav22.ndim > 1:
             wav22 = np.mean(wav22, axis=-1, dtype=np.float32)
 
-        lead_notes = ann["lead_notes"]
-        if ann.get("version") == 1:
-            lead_notes = [{**note, "string": 6 - note["string"]} for note in lead_notes]
+        lead_notes, tuning_hl, eff_open_hl = audiofret_labels(ann)
         gt_notes = normalize_analysis_durations(
             lead_notes,
             analysis_min_duration,
@@ -579,13 +667,12 @@ def _extract_song_mel_cache(
                     ext_notes = []
                     mels_ext = None
 
-        tuning_hl = tuple(int(x) for x in ann["tuning_high_to_low"])
-        eff_open_hl = tuple(int(p) + int(ann["capo"]) for p in tuning_hl)
+        verify_song(rec)
         song_caches.append(
             {
                 "song_id": rec["song_id"],
                 "split": rec["split"],
-                "capo": max(0, min(7, int(ann["capo"]))),
+                "capo": max(0, min(7, int(ann.get("capo", 0)))),
                 "tuning_hl": tuning_hl,
                 "cond_tuning": map_tuning_to_known_conditioning(tuning_hl),
                 "effective_open_hl": eff_open_hl,
@@ -1156,36 +1243,6 @@ def seed_audiofret_rng(seed: int) -> None:
     seed_training(seed)
 
 
-def capture_audiofret_rng(augmentation_rng: random.Random) -> dict[str, Any]:
-    """Retain sampler, dropout and augmentation random states at epoch boundaries."""
-    return {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-        "augmentation": augmentation_rng.getstate(),
-    }
-
-
-def restore_audiofret_rng(
-    state: dict[str, Any], augmentation_rng: random.Random
-) -> None:
-    """Restore saved random states instead of restarting a resumed epoch's stream."""
-    required = {"python", "numpy", "torch", "cuda", "augmentation"}
-    if state.keys() != required:
-        raise ValueError("Resume checkpoint lacks complete AudioFret RNG state")
-    if len(state["cuda"]) != (
-        torch.cuda.device_count() if torch.cuda.is_available() else 0
-    ):
-        raise ValueError("Resume CUDA RNG device count differs from checkpoint")
-    random.setstate(state["python"])
-    np.random.set_state(state["numpy"])
-    torch.set_rng_state(state["torch"])
-    if state["cuda"]:
-        torch.cuda.set_rng_state_all(state["cuda"])
-    augmentation_rng.setstate(state["augmentation"])
-
-
 def validate_audiofret_resume(
     state: dict[str, Any], cache_key: dict[str, Any], training_config: dict[str, Any]
 ) -> None:
@@ -1245,12 +1302,17 @@ def _verified_latent_manifest(
 ) -> dict[str, str]:
     """Bind each song to its audio, one encoder and the native Layer-19 window contract."""
     latent_manifest: dict[str, str] = {}
-    from src.ml.muscriptor_transcriber import _tap_cache_key
     from src.models.crnn_contract import file_sha256
+    from src.ml.muscriptor_transcriber import (
+        load_tap_audio_mono,
+        tap_cache_key,
+        verified_tap_features,
+    )
 
     if muscriptor_latent_dir is None:
         raise ValueError("Missing MuScriptor feature directory")
     weights = None
+    state = None
     for row in manifest:
         sid = row["song_id"]
         feature_path = muscriptor_latent_dir / f"{sid}.npz"
@@ -1263,18 +1325,43 @@ def _verified_latent_manifest(
             latent_manifest[sid] = hashlib.file_digest(stream, "sha256").hexdigest()
             stream.seek(0)
             with np.load(stream, allow_pickle=False) as artifact:
+                if "state_sha256" not in artifact.files:
+                    raise ValueError(f"Missing Layer-19 receipt for {sid}")
                 key = json.loads(str(artifact["key"]))
-        weights = weights or key["model_sha256"]
-        if len(weights) != 64 or any(c not in "0123456789abcdef" for c in weights):
-            raise ValueError("Invalid MuScriptor model digest")
-        if not any(
-            key
-            == _tap_cache_key(
-                file_sha256(Path(row[field])), weights, 18, 100, 5.0, 16000, None
-            )
-            for field in ("guitar_16k", "guitar_22k")
-        ):
-            raise ValueError(f"Mismatched Layer-19 features for {sid}")
+                if not isinstance(key, dict) or not isinstance(
+                    key.get("model_sha256"), str
+                ):
+                    raise ValueError(f"Invalid Layer-19 key for {sid}")
+                weights = weights or key["model_sha256"]
+                state = state or str(artifact["state_sha256"])
+                if len(weights) != 64 or any(
+                    c not in "0123456789abcdef" for c in weights
+                ):
+                    raise ValueError("Invalid MuScriptor model digest")
+                for field in ("guitar_16k", "guitar_22k"):
+                    source = Path(row[field])
+                    expected = tap_cache_key(
+                        file_sha256(source), weights, 18, 100, 5.0, 16000, None
+                    )
+                    if key != expected:
+                        continue
+                    features = verified_tap_features(
+                        artifact, expected, state, load_tap_audio_mono(source, 16000)
+                    )
+                    if (
+                        features.shape[1] != 1024
+                        or file_sha256(source) != expected["audio_sha256"]
+                    ):
+                        raise ValueError(f"Invalid Layer-19 features for {sid}")
+                    break
+                else:
+                    raise ValueError(f"Mismatched Layer-19 features for {sid}")
+            stream.seek(0)
+            if (
+                hashlib.file_digest(stream, "sha256").hexdigest()
+                != latent_manifest[sid]
+            ):
+                raise ValueError(f"Layer-19 archive changed during admission for {sid}")
     return latent_manifest
 
 
@@ -1322,6 +1409,8 @@ def train_audiofret(
             "use_muscriptor_latents requires an existing --muscriptor-latent-dir "
             "of per-song {song_id}.npz Layer-19 caches"
         )
+    if not 0 <= synthetic_capo_prob <= 1:
+        raise ValueError("Synthetic capo probability must be in [0, 1]")
     if use_muscriptor_latents:
         from src.ml.tart_audiofret import AudioConditionedFretT5, AudioFeatureConfig
     else:
@@ -1330,21 +1419,11 @@ def train_audiofret(
     from fret_t5.tokenization import DEFAULT_CONDITIONING_TUNINGS, MidiTabTokenizerV3
     from transformers import T5Config, T5ForConditionalGeneration
 
-    seed_audiofret_rng(seed)
-    if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    gpu_lock: ManagedTrainingSession | None = None
-    if device == "cuda":
-        gpu_lock = ManagedTrainingSession("audiofret_train", force=force_gpu_lock)
-        gpu_lock.acquire()
-    model: Any = None
-    optimizer: Any = None
-    scheduler: Any = None
-    try:
-        return _train_audiofret_locked(
+    with ExitStack() as session:
+        return _train_audiofret(
+            force_gpu_lock=force_gpu_lock,
+            session=session,
             corpus_dir=corpus_dir,
             pretrained_ckpt=pretrained_ckpt,
             out_dir=out_dir,
@@ -1380,20 +1459,12 @@ def train_audiofret(
             use_muscriptor_latents=use_muscriptor_latents,
             muscriptor_latent_dir=muscriptor_latent_dir,
         )
-    finally:
-        del model, optimizer, scheduler
-        gc.collect()
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-        if gpu_lock is not None:
-            gpu_lock.release()
 
 
-def _train_audiofret_locked(
+def _train_audiofret(
     *,
+    force_gpu_lock: bool,
+    session: ExitStack,
     corpus_dir: Path,
     pretrained_ckpt: Path,
     out_dir: Path,
@@ -1463,6 +1534,7 @@ def _train_audiofret_locked(
     )
     tab_token_info = build_tab_token_table(tokenizer.shared_token_to_id)
 
+    pretrained_digest = sha256(pretrained_ckpt)
     ck = torch.load(str(pretrained_ckpt), map_location="cpu", weights_only=False)
     pre_t5_sd = ck["model_state_dict"]
     pre_ae_sd = ck.get("audio_extractor_state_dict")
@@ -1494,9 +1566,8 @@ def _train_audiofret_locked(
     else:
         audio_config = AudioFeatureConfig(embedding_dim=256)
 
-    manifest = json.loads(
-        (corpus_dir / "corpus_manifest.json").read_text(encoding="utf-8")
-    )
+    manifest_bytes = (corpus_dir / "corpus_manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
     if any(r.get("split") not in {"train", "val"} for r in manifest):
         raise ValueError("Training manifests may contain only train/val songs")
     train_artists = {r["artist_key"] for r in manifest if r["split"] == "train"}
@@ -1526,8 +1597,19 @@ def _train_audiofret_locked(
         s1_meta = json.loads(stage1_summary.read_text(encoding="utf-8"))
         s1_th = s1_meta.get("calibrated_thresholds", {})
 
+    sources = {
+        row["song_id"]: song_input_digests(
+            row, external_midi_dir, validate_detector_inputs
+        )
+        for row in manifest
+    }
+    if len(sources) != len(manifest):
+        raise ValueError("Duplicate AudioFret song identity")
+    for row in manifest:
+        audiofret_labels(json.loads(Path(row["annotations"]).read_bytes()))
+
     cache_key = {
-        "version": 3,
+        "version": 4,
         "preserve_detector_context": preserve_detector_context,
         "trainer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "validate_detector_inputs": validate_detector_inputs,
@@ -1535,29 +1617,9 @@ def _train_audiofret_locked(
         "duration_policy_sha256": hashlib.sha256(
             (REPO_ROOT / "src/ml/note_duration_policy.py").read_bytes()
         ).hexdigest(),
-        "source_fingerprints": [
-            [
-                r["song_id"],
-                key,
-                _feature_digest(Path(r[key])),
-            ]
-            for r in manifest
-            for key in ("annotations", "guitar_16k", "guitar_22k")
-        ],
-        "manifest_sha256": hashlib.sha256(
-            (corpus_dir / "corpus_manifest.json").read_bytes()
-        ).hexdigest(),
-        "stage1_sha256": hashlib.sha256(stage1_ckpt.read_bytes()).hexdigest()
-        if stage1_ckpt
-        else None,
-        "external_midis_sha256": hashlib.sha256(
-            b"".join(
-                p.name.encode() + hashlib.sha256(p.read_bytes()).digest()
-                for p in sorted(external_midi_dir.glob("*.mid"))
-            )
-        ).hexdigest()
-        if external_midi_dir
-        else None,
+        "source_fingerprints": sources,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "stage1_sha256": sha256(stage1_ckpt) if stage1_ckpt else None,
         "song_ids": [str(r.get("song_id")) for r in manifest],
         "splits": [str(r.get("split")) for r in manifest],
         "stage1_ckpt": str(stage1_ckpt.resolve())
@@ -1581,7 +1643,12 @@ def _train_audiofret_locked(
     )
     training_config = {
         **({"latent_manifest": latent_manifest} if use_muscriptor_latents else {}),
-        "pretrained_sha256": hashlib.sha256(pretrained_ckpt.read_bytes()).hexdigest(),
+        "pretrained_sha256": pretrained_digest,
+        "synthetic_capo_prob": synthetic_capo_prob,
+        "tokenizer_sha256": hashlib.sha256(
+            json.dumps(tokenizer.shared_token_to_id, sort_keys=True).encode()
+        ).hexdigest(),
+        "corpus": fitting_identity(manifest, "guitar_22k"),
         "epochs": epochs,
         "batch_size": batch_size,
         **({"grad_accum": grad_accum} if grad_accum != 1 else {}),
@@ -1601,10 +1668,37 @@ def _train_audiofret_locked(
     }
     resume_state = None
     if resume:
-        resume_state = torch.load(
-            str(state_ckpt_path), map_location="cpu", weights_only=False
+        resume_state = load_resume_state(
+            state_ckpt_path, best_ckpt_path, training_config
         )
         validate_audiofret_resume(resume_state, cache_key, training_config)
+
+    def verify_inputs() -> None:
+        if (
+            sha256(pretrained_ckpt) != pretrained_digest
+            or (
+                stage1_ckpt is not None
+                and sha256(stage1_ckpt) != cache_key["stage1_sha256"]
+            )
+            or sha256(corpus_dir / "corpus_manifest.json")
+            != cache_key["manifest_sha256"]
+        ):
+            raise ValueError("AudioFret training inputs changed after admission")
+        for row in manifest:
+            if (
+                song_input_digests(row, external_midi_dir, validate_detector_inputs)
+                != sources[row["song_id"]]
+            ):
+                raise ValueError(f"AudioFret inputs changed for {row['song_id']}")
+
+    verify_inputs()
+    if device == "cuda":
+        session.enter_context(
+            ManagedTrainingSession("audiofret_train", force=force_gpu_lock)
+        )
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    seed_audiofret_rng(seed)
     caches: list[dict[str, Any]] | None = None
     if resolved_mel_cache.is_file():
         try:
@@ -1638,12 +1732,15 @@ def _train_audiofret_locked(
             preserve_detector_context=preserve_detector_context,
             analysis_min_duration=analysis_min_duration,
             song_cache_dir=out_dir / "song_cache" / cache_identity,
+            expected_sources=sources,
+            expected_stage1_sha256=cache_key["stage1_sha256"],
             device=device,
         )
         if preserve_detector_context:
             validate_detector_context_cache(
                 caches, analysis_min_duration=analysis_min_duration
             )
+        verify_inputs()
         _save_features(
             {"cache_key": cache_key, "caches": caches},
             resolved_mel_cache,
@@ -1655,6 +1752,10 @@ def _train_audiofret_locked(
             caches, analysis_min_duration=analysis_min_duration
         )
 
+    if [(c["song_id"], c["split"]) for c in caches] != [
+        (r["song_id"], r["split"]) for r in manifest
+    ]:
+        raise ValueError("Cached AudioFret songs do not match the admitted split")
     if use_muscriptor_latents:
         for cache in caches:
             cache["latent_sha256"] = latent_manifest[cache["song_id"]]
@@ -1671,6 +1772,7 @@ def _train_audiofret_locked(
         require_targets=True,
         supervised_notes_per_chunk=balanced_supervised_notes,
         synthetic_capo_prob=synthetic_capo_prob,
+        latent_dir=muscriptor_latent_dir if use_muscriptor_latents else None,
     )
     if balanced_supervised_notes is not None:
         train_ds.chunks = balance_training_chunks(
@@ -1785,9 +1887,9 @@ def _train_audiofret_locked(
         train_finished = False
         if resume_state is not None:
             st = resume_state
-            model.t5_model.load_state_dict(st["model_state_dict"], strict=False)
+            model.t5_model.load_state_dict(st["model_state_dict"], strict=True)
             model.audio_extractor.load_state_dict(
-                st["audio_extractor_state_dict"], strict=not use_muscriptor_latents
+                st["audio_extractor_state_dict"], strict=True
             )
             optimizer.load_state_dict(st["optimizer"])
             scheduler.load_state_dict(st["scheduler"])
@@ -1799,6 +1901,7 @@ def _train_audiofret_locked(
             history = list(st["history"])
             base_val = dict(st["base_val"])
             train_finished = bool(st.get("train_finished", False))
+            best_file = BestCheckpoint(best_ckpt_path, st["best_checkpoint_sha256"])
             restore_audiofret_rng(st.get("rng_state", {}), train_ds.rng)
             print(
                 f"[Resume] Restored AudioFret epoch {st['epoch']}/{epochs} "
@@ -1825,6 +1928,7 @@ def _train_audiofret_locked(
                 },
                 best_ckpt_path,
             )
+            best_file = BestCheckpoint(best_ckpt_path, sha256(best_ckpt_path))
             history = [{"epoch": 0, "train_loss": None, **base_val}]
             no_improve = 0
 
@@ -1954,7 +2058,7 @@ def _train_audiofret_locked(
                     best_acc = val_m["val_exact_acc"]
                     best_val_metrics = val_m
                     best_epoch = epoch
-                    _torch_save_atomic(
+                    best_file.stage(
                         {
                             "model_state_dict": model.t5_model.state_dict(),
                             "audio_extractor_state_dict": model.audio_extractor.state_dict(),
@@ -1963,7 +2067,6 @@ def _train_audiofret_locked(
                             "val_exact_acc": val_m["val_exact_acc"],
                             "model_config": None,
                         },
-                        best_ckpt_path,
                     )
                     print(
                         f"  -> Saved new best AudioFret checkpoint (epoch={epoch}, Exact={best_acc:.4f})",
@@ -1992,9 +2095,12 @@ def _train_audiofret_locked(
                         "cache_key": cache_key,
                         "training_config": training_config,
                         "rng_state": capture_audiofret_rng(train_ds.rng),
+                        "best_checkpoint_sha256": best_file.digest,
+                        "previous_best_sha256": best_file.previous,
                     },
                     state_ckpt_path,
                 )
+                best_file.publish()
 
                 if stop_early:
                     print(
@@ -2029,6 +2135,7 @@ def _train_audiofret_locked(
         unchanged_best = False
         wise_decoding_evaluations = 0
 
+        best_file.verify()
         if best_ckpt_path.is_file():
             ft_ck = torch.load(
                 str(best_ckpt_path), map_location="cpu", weights_only=False

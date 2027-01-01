@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ntpath
-from src.orchestration.native_work import await_completion
-from src.pipeline.job_store import JobReceiptError
 import json
 import os
 import shutil
@@ -25,16 +23,23 @@ from fastapi import (
     Form,
     Header,
     HTTPException,
+    Request,
     UploadFile,
     WebSocket,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sse_starlette.sse import EventSourceResponse
 from starlette.responses import Response
 
+from src.api.job_outputs import (
+    checkpoint_exports,
+    conversion_report,
+    recover_outputs,
+    verified_formats,
+)
 from src.api.auth import (
     ServicePolicyMiddleware,
     get_principal,
@@ -50,6 +55,7 @@ from src.models.checkpoints import (
 )
 from src.models.chord_events import flatten_chord_notes
 from src.models.job import JobState, JobStatus
+from src.orchestration.native_work import await_completion, run_native_work
 from src.orchestration.owned_directory import cleanup_is_uncertain
 from src.orchestration.windows_command import (
     CommandCleanupIncomplete,
@@ -57,7 +63,7 @@ from src.orchestration.windows_command import (
 )
 from src.pipeline.chart_options import ChartPreset, split_exporters
 from src.pipeline.job_runner import JobRunner
-from src.pipeline.job_store import JobStore
+from src.pipeline.job_store import JobReceiptError, JobStore, StaleAttempt
 from src.pipeline.preset_loader import describe_presets, load_preset
 from src.pipeline.qa_status import (
     KEYBOARD_LISTENING_FILENAME,
@@ -85,6 +91,8 @@ from src.studio.chart_studio import (
     read_studio_stem_bytes,
     resolve_chart_path,
 )
+from src.studio.snapshots import DraftSnapshot, validate_snapshot
+from src.utils.hashing import file_sha256
 from src.utils.logger import get_job_logger, setup_logger
 
 logger = setup_logger("feedback.server")
@@ -155,12 +163,17 @@ def _staging_protected(path: Path) -> bool:
     """Retain active and unresolved job inputs during age-based pruning."""
     try:
         state = job_store.get(path.name)
+        if state is None and job_store.uploading(path.name):
+            return True
+    except JobReceiptError:
+        return True
     except ValueError:
         return (job_store.root / f"{path.name}.json").exists()
     return path.name in pending_uploads or bool(
         state
         and (
             state.cleanup_required
+            or state.cancellation_pending
             or state.status in {JobStatus.PENDING, JobStatus.PROCESSING}
         )
     )
@@ -192,13 +205,26 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         if (
             state.workflow == "specialist"
             and state.status in {JobStatus.PENDING, JobStatus.PROCESSING}
-            and not job_runner.active_count()
+            and not job_runner.is_active(state.job_id)
+            and not job_store.uploading(state.job_id)
         ):
-            state.status = JobStatus.FAILED
-            state.stage = "interrupted"
-            state.error = "Service restarted. Verify cleanup before retrying."
-            state.cleanup_required = True
-            job_store.save(state)
+            with job_store.attempt(state.job_id, expected=state, recovery=True) as job:
+                if job is None:
+                    continue
+                if await run_native_work(recover_outputs, OUTPUT_ROOT, job):
+                    job.status = JobStatus.COMPLETED
+                    job.progress = 1.0
+                    job.stage = "completed"
+                else:
+                    job.status = JobStatus.FAILED
+                    job.stage = "interrupted"
+                    job.error = "Service restarted. Verify cleanup before retrying."
+                    job.cleanup_required = True
+                try:
+                    job_store.save(job)
+                except StaleAttempt:
+                    continue
+                _finish_staging(job, job.cleanup_required)
     staging_cleaner.prune()
     cleaner_task = asyncio.create_task(staging_cleaner.run(), name="staging-cleaner")
     try:
@@ -212,6 +238,15 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(title="FeedBack Chart Generation GUI API", lifespan=lifespan)
+
+
+@app.exception_handler(JobReceiptError)
+async def _receipt_error(request: Request, exc: JobReceiptError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409, content={"detail": "Job receipt requires repair"}
+    )
+
+
 app.add_middleware(
     RequestBodyLimit,
     max_bytes=MAX_REQUEST_BODY_BYTES,
@@ -245,6 +280,15 @@ def _get_owned_job(job_id: str, owner_id: str) -> JobState:
 
 
 pending_uploads: set[str] = set()
+cancelled_uploads: dict[str, float] = {}
+
+
+def _check_upload_cancelled(job_id: str) -> None:
+    if job_id in cancelled_uploads and (
+        job_id in pending_uploads or cancelled_uploads[job_id] > time.monotonic()
+    ):
+        raise HTTPException(status_code=409, detail="Submission was cancelled")
+    cancelled_uploads.pop(job_id, None)
 
 
 def _check_admission(owner_id: str) -> None:
@@ -271,16 +315,46 @@ def _cleanup_hold() -> bool:
         require_native_admission()
     except CommandCleanupIncomplete:
         return True
-    states = job_store.list()
-    return bool(getattr(job_store, "unreadable", ())) or any(
-        state.cleanup_required for state in states
+    try:
+        states = job_store.list()
+    except JobReceiptError:
+        return True
+    return (
+        bool(getattr(job_store, "unreadable", ()))
+        or bool(getattr(job_store, "quarantined", ()))
+        or any(
+            state.cleanup_required
+            or (
+                state.cancellation_pending and not job_store.worker_active(state.job_id)
+            )
+            for state in states
+        )
     )
 
 
-async def emit_progress(job_id: str, event_type: str, data: dict[str, object]) -> None:
+async def emit_progress(
+    job_id: str,
+    event_type: str,
+    data: dict[str, object],
+    *,
+    attempt_id: str | None = None,
+) -> None:
     """Persist and broadcast one job-scoped progress event."""
     state = job_store.get(job_id)
+    if attempt_id is not None and (
+        state is None
+        or state.attempt_id != attempt_id
+        or state.status != JobStatus.PROCESSING
+    ):
+        return
     if state is not None:
+        if state.status == JobStatus.FAILED and state.stage == "interrupted":
+            return
+        if state.status == JobStatus.CANCELLED and event_type not in {
+            "cancelled",
+            "pipeline_cancelled",
+        }:
+            return
         if state.cleanup_required:
             state.stage = "cleanup_required"
         elif event_type != "heartbeat":
@@ -291,7 +365,10 @@ async def emit_progress(job_id: str, event_type: str, data: dict[str, object]) -
                 state.progress = max(0.0, min(1.0, float(progress_value)))
         elif event_type in STAGE_PROGRESS:
             state.progress = max(state.progress, STAGE_PROGRESS[event_type])
-        job_store.save(state)
+        try:
+            job_store.save(state)
+        except StaleAttempt:
+            return
 
     job_event_counters[job_id] += 1
     event_id = str(job_event_counters[job_id])
@@ -318,12 +395,6 @@ async def emit_progress(job_id: str, event_type: str, data: dict[str, object]) -
         "data": data,
         "retry": 5000,
     }
-    if state is not None:
-        await job_socket_hub.broadcast(payload, owner_id=state.owner_id, job_id=job_id)
-        if state.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
-            await bridge_server.broadcast(
-                payload, owner_id=state.owner_id, job_id=job_id
-            )
     for queue in list(subscribers.get(job_id, ())):
         if queue.full():
             try:
@@ -334,28 +405,91 @@ async def emit_progress(job_id: str, event_type: str, data: dict[str, object]) -
             queue.put_nowait(payload)
         except asyncio.QueueFull:
             continue
+    if state is not None:
+        await job_socket_hub.broadcast(payload, owner_id=state.owner_id, job_id=job_id)
+        if state.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
+            await bridge_server.broadcast(
+                payload, owner_id=state.owner_id, job_id=job_id
+            )
 
 
 def _progress_callback(
     job_id: str,
+    attempt_id: str | None,
 ) -> Callable[[str, dict[str, object]], Awaitable[None]]:
     async def callback(event_type: str, data: dict[str, object]) -> None:
-        await emit_progress(job_id, event_type, data)
+        await emit_progress(job_id, event_type, data, attempt_id=attempt_id)
 
     return callback
 
 
 async def _execute_job(
-    job_id: str, source: str, source_kind: str, replay_from: str | None = None
+    job_id: str,
+    source: str,
+    source_kind: str,
+    replay_from: str | None = None,
+    *,
+    expected: JobState | None = None,
 ) -> None:
-    state = job_store.get(job_id)
-    if state is None:
+    with job_store.attempt(job_id, expected=expected) as claimed:
+        if claimed is not None:
+            await _execute_claimed(claimed, source, source_kind, replay_from)
+
+
+async def _watch_cancellation(state: JobState, owner: asyncio.Task[Any]) -> None:
+    """Forward another Studio process's cancellation to the owning task."""
+    while not owner.done() and not owner.cancelling():
+        await asyncio.sleep(0.25)
+        try:
+            current = await asyncio.to_thread(job_store.get, state.job_id)
+        except (JobReceiptError, OSError):
+            current = None
+        if (
+            not current
+            or current.attempt_id != state.attempt_id
+            or current.status == JobStatus.CANCELLED
+        ):
+            if not owner.cancelling() and not owner.done():
+                owner.cancel()
+            return
+        if current.status != JobStatus.PROCESSING:
+            return
+
+
+def _finish_staging(worker: JobState, cleanup_required: bool) -> None:
+    """Keep unresolved inputs protected until native work and removal have finished."""
+    current = job_store.get(worker.job_id)
+    if not current or current.attempt_id != worker.attempt_id:
         return
-    state.status = JobStatus.PROCESSING
-    state.stage = "starting"
-    job_store.save(state)
+    if cleanup_required or current.cleanup_required:
+        return
+    if current.status not in {
+        JobStatus.CANCELLED,
+        JobStatus.COMPLETED,
+        JobStatus.FAILED,
+    }:
+        return
+    staging_path = STAGING_ROOT / worker.job_id
+    try:
+        if staging_path.exists():
+            shutil.rmtree(staging_path)
+    except OSError as exc:
+        current.cleanup_required = True
+        current.stage = "cleanup_required"
+        current.cleanup_notes.append(f"Staging removal failed: {type(exc).__name__}")
+        job_store.save(current)
+        logger.exception("Staging cleanup failed for job %s", worker.job_id)
+        return
+    if current.cancellation_pending:
+        job_store.finish_cancellation(worker)
+
+
+async def _execute_claimed(
+    state: JobState, source: str, source_kind: str, replay_from: str | None
+) -> None:
+    job_id = state.job_id
     tracker: dict[str, object] = {"stage": "starting", "progress": 0.0}
-    original_callback = _progress_callback(job_id)
+    original_callback = _progress_callback(job_id, state.attempt_id)
 
     async def callback(event_type: str, data: dict[str, object]) -> None:
         if event_type != "heartbeat":
@@ -411,6 +545,11 @@ async def _execute_job(
             except Exception as exc:
                 logger.warning("Heartbeat failed for job %s: %s", job_id, exc)
 
+    owner = asyncio.current_task()
+    assert owner is not None
+    watch = asyncio.create_task(
+        _watch_cancellation(state, owner), name=f"cancellation-{job_id}"
+    )
     heartbeat_task = asyncio.create_task(_heartbeat_loop(), name=f"heartbeat-{job_id}")
     cleanup_required = False
     try:
@@ -449,6 +588,9 @@ async def _execute_job(
             artifact = result["feedpak"]
             state.qa_completion = result["qa_completion"]
             state.model_summary = summarize_model_run(result) or None
+            await run_native_work(checkpoint_exports, job_output, state, result)
+            state.stage = "exports_verified"
+            job_store.save(state)
         elif replay_from is not None:
             artifact = await replay_from_qa(
                 replay_from,
@@ -469,6 +611,13 @@ async def _execute_job(
         else:
             raise ValueError(f"Unsupported source kind: {source_kind}")
 
+        current = job_store.get(job_id)
+        if (
+            not current
+            or current.status != JobStatus.PROCESSING
+            or current.attempt_id != state.attempt_id
+        ):
+            return
         state.status = JobStatus.COMPLETED
         state.stage = "completed"
         state.progress = 1.0
@@ -485,15 +634,32 @@ async def _execute_job(
             job_id,
             "pipeline_complete",
             {
-                "artifact": artifact,
+                "artifact": Path(artifact).name,
                 "workflow": state.workflow,
                 "qa_completion": state.qa_completion,
             },
         )
-    except asyncio.CancelledError:
-        state.status = JobStatus.CANCELLED
-        state.stage = "cancelled"
-        job_store.save(state)
+    except asyncio.CancelledError as exc:
+        if state.status == JobStatus.COMPLETED:
+            raise
+        current = job_store.get(job_id)
+        cleanup_required = cleanup_is_uncertain(exc)
+        if (
+            current
+            and current.status in {JobStatus.PROCESSING, JobStatus.CANCELLED}
+            and current.attempt_id == state.attempt_id
+        ):
+            current.status = JobStatus.CANCELLED
+            if cleanup_required:
+                current.cleanup_required = True
+                current.cleanup_notes.extend(getattr(exc, "__notes__", []))
+                current.cleanup_notes.append(
+                    "Native cleanup was uncertain during cancellation"
+                )
+            current.stage = (
+                "cleanup_required" if current.cleanup_required else "cancelled"
+            )
+            job_store.save(current)
         telemetry.record_job_finished("cancelled")
         get_job_logger(
             job_id,
@@ -503,10 +669,15 @@ async def _execute_job(
         await emit_progress(job_id, "pipeline_cancelled", {})
         raise
     except Exception as exc:
-        if state.status == JobStatus.COMPLETED:
+        current = job_store.get(job_id)
+        if current and current.status == JobStatus.COMPLETED:
             logger.exception("Completed job notification failed")
             return
         cleanup_required = cleanup_is_uncertain(exc)
+        if current and current.status == JobStatus.CANCELLED:
+            if not cleanup_required:
+                return
+            state = current
         state.cleanup_required = cleanup_required
         state.cleanup_notes = list(getattr(exc, "__notes__", []))
         telemetry.record_error(state.stage, type(exc).__name__)
@@ -525,12 +696,15 @@ async def _execute_job(
         )
         await emit_progress(job_id, "pipeline_error", {"error": str(exc)})
     finally:
+        watch.cancel()
         heartbeat_task.cancel()
-        await asyncio.gather(heartbeat_task, return_exceptions=True)
-        telemetry.set_active_jobs(max(job_runner.active_count() - 1, 0))
-        staging_path = STAGING_ROOT / job_id
-        if not cleanup_required and staging_path.exists():
-            shutil.rmtree(staging_path)
+        try:
+            await await_completion(
+                asyncio.gather(watch, heartbeat_task, return_exceptions=True)
+            )
+        finally:
+            telemetry.set_active_jobs(max(job_runner.active_count() - 1, 0))
+            _finish_staging(state, cleanup_required)
 
 
 async def _save_upload(file: UploadFile, destination: Path | None) -> str:
@@ -643,10 +817,42 @@ async def process_file(
     job_id = (
         _identity(owner_id, submission_id)[:32] if submission_id else uuid.uuid4().hex
     )
-    if job_id in pending_uploads:
-        raise HTTPException(409, "Upload already in progress")
+    _check_upload_cancelled(job_id)
+    with job_store.submission(job_id) as accepted:
+        if not accepted or job_id in pending_uploads:
+            raise HTTPException(409, "Upload already in progress")
+        return await _admit_upload(
+            file,
+            owner_id,
+            job_id,
+            safe_name,
+            qa_mode,
+            melody_mode,
+            compact_grips,
+            preset,
+            separator,
+            stage1_backend,
+            corroborator,
+            formats,
+        )
+
+
+async def _admit_upload(
+    file: UploadFile,
+    owner_id: str,
+    job_id: str,
+    safe_name: str,
+    qa_mode: Literal["none", "local", "frontier", "both"],
+    melody_mode: Literal["adaptive", "instrument", "vocal", "spotlight"],
+    compact_grips: bool,
+    preset: ChartPreset,
+    separator: str | None,
+    stage1_backend: str | None,
+    corroborator: str | None,
+    formats: tuple[str, ...] | None,
+) -> dict[str, str]:
     try:
-        previous = job_store.get(job_id) if submission_id else None
+        previous = job_store.get(job_id)
     except JobReceiptError:
         raise HTTPException(409, "Job receipt requires repair") from None
     if not previous:
@@ -655,6 +861,9 @@ async def process_file(
     pending_uploads.add(job_id)
     try:
         content = await _save_upload(file, None if previous else destination)
+        if not previous and job_id in cancelled_uploads:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(409, "Submission was cancelled")
     finally:
         pending_uploads.discard(job_id)
     request_digest = _identity(
@@ -697,7 +906,8 @@ async def process_file(
     )
     job_store.save(state)
     job_runner.submit(
-        job_id, lambda: _execute_job(job_id, str(destination), source_kind)
+        job_id,
+        lambda: _execute_job(job_id, str(destination), source_kind, expected=state),
     )
     telemetry.record_job_submitted(source_kind)
     telemetry.set_active_jobs(job_runner.active_count())
@@ -707,26 +917,57 @@ async def process_file(
     return {"status": "started", "job_id": job_id, "filename": safe_name}
 
 
+def _job_snapshot(state: JobState) -> dict[str, object]:
+    return state.model_dump(
+        mode="json",
+        exclude={
+            "staged_path",
+            "artifact_path",
+            "request_sha256",
+            "attempt_id",
+            "artifact_sha256",
+            "export_sha256",
+            "interchange_sha256",
+        },
+    )
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job(
     job_id: str, owner_id: str = Depends(get_principal)
 ) -> dict[str, object]:
     """Return one owned job's durable state."""
-    return _get_owned_job(job_id, owner_id).model_dump(mode="json")
+    return _job_snapshot(_get_owned_job(job_id, owner_id))
 
 
 @app.get("/api/jobs")
 async def list_jobs(
-    owner_id: str = Depends(get_principal), offset: int = 0, limit: int = 100
+    owner_id: str = Depends(get_principal),
+    offset: int = 0,
+    limit: int = 100,
+    before: str | None = None,
+    status: JobStatus | None = None,
 ) -> list[dict[str, object]]:
     """Return durable jobs belonging to the current owner."""
     if offset < 0 or not 1 <= limit <= 500:
         raise HTTPException(status_code=422, detail="Invalid history page")
-    return [
-        state.model_dump(mode="json")
-        for state in job_store.list()
-        if state.owner_id == owner_id
-    ][offset : offset + limit]
+    store = job_store
+    boundary = None
+    if before is not None:
+        if (
+            offset
+            or len(before) != 32
+            or any(c not in "0123456789abcdef" for c in before)
+        ):
+            raise HTTPException(status_code=422, detail="Invalid history cursor")
+        anchor = store.get(before)
+        if anchor is None or anchor.owner_id != owner_id:
+            raise HTTPException(status_code=404, detail="Unknown history cursor")
+        boundary = (anchor.created_at, anchor.job_id)
+    states = store.page(
+        owner_id, status=status, before=boundary, offset=offset, limit=limit
+    )
+    return [_job_snapshot(state) for state in states]
 
 
 def _read_job_log_lines(
@@ -802,28 +1043,47 @@ async def progress_stream(
     initial = _get_owned_job(job_id, owner_id)
     last_id = (
         int(last_event_id)
-        if isinstance(last_event_id, str) and last_event_id.isdigit()
+        if isinstance(last_event_id, str)
+        and len(last_event_id) <= 20
+        and last_event_id.isascii()
+        and last_event_id.isdigit()
         else None
     )
 
+    history = tuple(job_events.get(job_id, ()))
+    latest = int(history[-1]["id"]) if history else 0
+    terminal_event = {
+        JobStatus.COMPLETED: "pipeline_complete",
+        JobStatus.FAILED: "pipeline_error",
+        JobStatus.CANCELLED: "pipeline_cancelled",
+    }.get(initial.status)
+    replay = (
+        last_id is not None
+        and history
+        and int(history[0]["id"]) - 1 <= last_id <= latest
+        and (
+            not terminal_event
+            or (last_id < latest and history[-1]["event"] == terminal_event)
+        )
+    )
     client_queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=100)
     subscribers[job_id].add(client_queue)
 
     async def event_generator() -> AsyncGenerator[dict[str, Any], None]:
         try:
-            if last_id is not None:
-                # Replay missed events from history buffer
-                for ev in job_events[job_id]:
+            if replay and last_id is not None:
+                for ev in history:
                     if int(ev["id"]) > last_id:
                         yield ev
             else:
-                # Send initial snapshot
                 yield {
-                    "id": "0",
+                    "id": str(latest),
                     "event": "snapshot",
-                    "data": initial.model_dump_json(),
+                    "data": json.dumps(_job_snapshot(initial)),
                     "retry": 5000,
                 }
+            if terminal_event:
+                return
             while True:
                 event = await client_queue.get()
                 yield {
@@ -858,35 +1118,14 @@ async def job_progress_websocket(websocket: WebSocket, job_id: str) -> None:
         owner_id=owner_id,
         job_id=job_id,
         protocol=protocol,
-        initial={"type": "snapshot", "data": initial.model_dump(mode="json")},
+        initial={"type": "snapshot", "data": _job_snapshot(initial)},
         terminal=initial.status
         in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED},
     )
 
 
-def _job_formats(job_id: str, artifact: Path) -> dict[str, Path]:
-    root = (OUTPUT_ROOT / job_id).resolve()
-    if artifact.parent != root:
-        return {}
-    candidates = {
-        "gp5": artifact.with_suffix(".gp5"),
-        "musicxml": root / "specialist" / "lead_tab.musicxml",
-    }
-    return {
-        key: path
-        for key, path in candidates.items()
-        if path.is_file() and path.resolve() == path
-    }
-
-
-@app.get("/api/jobs/{job_id}/artifact")
-async def download_artifact(
-    job_id: str,
-    owner_id: str = Depends(get_principal),
-    file_format: Literal["feedpak", "gp5", "musicxml"] = "feedpak",
-) -> FileResponse:
-    """Download an available export belonging to this completed job."""
-    state = _get_owned_job(job_id, owner_id)
+async def _job_artifact(state: JobState) -> Path:
+    job_id = state.job_id
     if state.status != JobStatus.COMPLETED or not state.artifact_path:
         raise HTTPException(status_code=409, detail="Job has no completed artifact")
     artifact = Path(state.artifact_path).resolve()
@@ -900,8 +1139,27 @@ async def download_artifact(
         raise HTTPException(status_code=403, detail="Invalid artifact path")
     if not artifact.is_file():
         raise HTTPException(status_code=404, detail="Artifact file is missing")
+    if state.artifact_sha256 and (
+        artifact.parent != OUTPUT_ROOT / job_id
+        or await asyncio.to_thread(file_sha256, artifact) != state.artifact_sha256
+    ):
+        raise HTTPException(409, "Job artifact changed since completion")
+    return artifact
+
+
+@app.get("/api/jobs/{job_id}/artifact")
+async def download_artifact(
+    job_id: str,
+    owner_id: str = Depends(get_principal),
+    file_format: Literal["feedpak", "gp5", "musicxml"] = "feedpak",
+) -> FileResponse:
+    """Download an available export belonging to this completed job."""
+    state = _get_owned_job(job_id, owner_id)
+    artifact = await _job_artifact(state)
     if file_format != "feedpak":
-        extra = _job_formats(job_id, artifact).get(file_format)
+        extra = (
+            await asyncio.to_thread(verified_formats, OUTPUT_ROOT, state, artifact)
+        ).get(file_format)
         if extra is None:
             raise HTTPException(status_code=404, detail="Export unavailable")
         return FileResponse(
@@ -924,17 +1182,7 @@ async def job_report(
     import zipfile
 
     state = _get_owned_job(job_id, owner_id)
-    if state.status != JobStatus.COMPLETED or not state.artifact_path:
-        raise HTTPException(status_code=409, detail="Job has no completed artifact")
-    artifact = Path(state.artifact_path).resolve()
-    try:
-        artifact = Path(
-            safe_join(str(OUTPUT_ROOT), str(artifact.relative_to(OUTPUT_ROOT)))
-        )
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Invalid artifact path") from None
-    if not artifact.is_file():
-        raise HTTPException(status_code=404, detail="Artifact file is missing")
+    artifact = await _job_artifact(state)
     try:
         with zipfile.ZipFile(artifact) as zf:
             names = zf.namelist()
@@ -966,6 +1214,7 @@ async def job_report(
     duration = max((t + d for t, d in zip(times, durations)), default=0.0)
     from src.pipeline.stage_checkpoint import completed_stages
 
+    formats = await asyncio.to_thread(verified_formats, OUTPUT_ROOT, state, artifact)
     return {
         "job_id": job_id,
         "workflow": state.workflow,
@@ -987,7 +1236,13 @@ async def job_report(
         "notes_per_second": round(len(guitar_notes) / duration, 2) if duration else 0.0,
         "strings": {str(k): v for k, v in sorted(strings.items())},
         "artifact_bytes": artifact.stat().st_size,
-        "additional_formats": list(_job_formats(job_id, artifact)),
+        "additional_formats": list(formats),
+        "gp5_interchange": await asyncio.to_thread(
+            conversion_report, OUTPUT_ROOT, state, formats, "gp5"
+        ),
+        "musicxml_interchange": await asyncio.to_thread(
+            conversion_report, OUTPUT_ROOT, state, formats, "musicxml"
+        ),
         "entries": names,
         "manifest": manifest[:4000],
         "checkpoints": completed_stages(OUTPUT_ROOT / job_id),
@@ -1188,6 +1443,7 @@ async def replay_job(
             str(prior_output),
             prior.source_kind,
             replay_from=str(prior_output),
+            expected=state,
         ),
     )
     telemetry.record_job_submitted(f"{prior.source_kind}_replay")
@@ -1198,6 +1454,30 @@ async def replay_job(
     return {"status": "started", "job_id": new_job_id, "replay_from": job_id}
 
 
+@app.post("/api/submissions/{submission_id}/cancel")
+async def cancel_submission(
+    submission_id: str, owner_id: str = Depends(get_principal)
+) -> dict[str, str]:
+    """Stop an admitted job or fence a delayed upload in the local service."""
+    if len(submission_id) != 32 or any(
+        c not in "0123456789abcdef" for c in submission_id
+    ):
+        raise HTTPException(status_code=422, detail="Invalid submission ID")
+    job_id = _identity(owner_id, submission_id)[:32]
+    if job_store.get(job_id):
+        return await cancel_job(job_id, owner_id)
+    if job_id not in pending_uploads and job_store.uploading(job_id):
+        raise HTTPException(409, "Another process is admitting the submission. Retry.")
+    now = time.monotonic()
+    for key, expiry in list(cancelled_uploads.items()):
+        if expiry <= now and key not in pending_uploads:
+            del cancelled_uploads[key]
+    if len(cancelled_uploads) >= 2048 and job_id not in cancelled_uploads:
+        raise HTTPException(status_code=429, detail="Too many pending cancellations")
+    cancelled_uploads[job_id] = now + 600
+    return {"status": JobStatus.CANCELLED.value}
+
+
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(
     job_id: str, owner_id: str = Depends(get_principal)
@@ -1206,11 +1486,21 @@ async def cancel_job(
     state = _get_owned_job(job_id, owner_id)
     if state.status in {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}:
         return {"job_id": job_id, "status": state.status.value}
-    job_runner.cancel(job_id)
-    telemetry.set_active_jobs(job_runner.active_count())
     state.status = JobStatus.CANCELLED
     state.stage = "cancelled"
-    job_store.save(state)
+    try:
+        job_store.save(state)
+    except StaleAttempt:
+        current = _get_owned_job(job_id, owner_id)
+        if current.status in {
+            JobStatus.COMPLETED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        }:
+            return {"job_id": job_id, "status": current.status.value}
+        raise HTTPException(409, "Job changed during cancellation. Retry.") from None
+    job_runner.cancel(job_id)
+    telemetry.set_active_jobs(job_runner.active_count())
     await emit_progress(job_id, "cancelled", {})
     return {"job_id": job_id, "status": JobStatus.CANCELLED.value}
 
@@ -1297,7 +1587,11 @@ def _studio_roots_for_owner(owner_id: str) -> list[Path]:
     roots: list[Path] = []
     seen: set[Path] = set()
     for state in job_store.list():
-        if state.owner_id != owner_id or not state.artifact_path:
+        if (
+            state.owner_id != owner_id
+            or state.status != JobStatus.COMPLETED
+            or not state.artifact_path
+        ):
             continue
         parent = Path(state.artifact_path).resolve().parent
         if parent.is_dir() and parent not in seen:
@@ -1366,14 +1660,32 @@ async def studio_edit_chart(
 ) -> dict[str, object]:
     """Apply a collaborative musician edit (remove, octave, pitch-locked fret, propagate)."""
     try:
-        await asyncio.to_thread(
-            resolve_chart_path, chart_id, _studio_roots_for_owner(owner_id)
+        roots = _studio_roots_for_owner(owner_id)
+        await asyncio.to_thread(resolve_chart_path, chart_id, roots)
+        return await asyncio.to_thread(
+            apply_studio_edit, payload, chart_id=chart_id, search_roots=roots
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
-    return await asyncio.to_thread(apply_studio_edit, payload)
+
+
+@app.post("/api/studio/charts/{chart_id}/validate-snapshot")
+async def studio_validate_snapshot(
+    chart_id: str,
+    payload: DraftSnapshot,
+    owner_id: str = Depends(get_principal),
+) -> dict[str, object]:
+    """Check a saved draft against the caller's matching chart before restore."""
+    try:
+        return await asyncio.to_thread(
+            validate_snapshot, chart_id, payload, _studio_roots_for_owner(owner_id)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
 
 
 @app.post("/api/studio/charts/{chart_id}/qa-plan")

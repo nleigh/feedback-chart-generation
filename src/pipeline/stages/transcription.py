@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from src.worker_paths import worker_path
 
+import hashlib
+from io import BytesIO
 import json
 import subprocess
 import sys
@@ -20,6 +22,17 @@ from src.pipeline.contracts import (
     TranscriptionDraft,
 )
 from src.pipeline.stages.state import SongState
+from src.utils.hashing import file_sha256
+
+
+def verified_muscriptor_midi(metadata: dict[str, Any]) -> Path:
+    """Check the selected MIDI again at the handoff to Stage 1."""
+    path = Path(metadata.get("midi_path") or "")
+    if not path.is_file():
+        raise FileNotFoundError("Selected MuScriptor MIDI is missing")
+    if file_sha256(path) != metadata.get("midi_sha256"):
+        raise ValueError("Selected MuScriptor MIDI changed or has no verified digest")
+    return path
 
 
 def extract_secondary_corroborated_events(
@@ -27,37 +40,47 @@ def extract_secondary_corroborated_events(
     *,
     work_dir: Path | None = None,
     kong_midi_path: Path | None = None,
+    kong_cache_identity: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[float, int]] | None, dict[str, Any]]:
     """Extract secondary (onset_sec, midi) corroboration events for MuScriptor-primary runs.
 
-    Prefers an explicit or cached Stage-1 Kong MIDI when available, falling back
-    to lightweight auxiliary note candidates so MuScriptor-LoRA primary runs
-    receive symmetric corroboration during refiner pruning.
+    Prefer an explicit input. Automatic discovery requires the caller's expected
+    TART identity and a matching MIDI digest. Otherwise use auxiliary candidates.
     """
     resolved_midi: Path | None = None
+    expected_digest: str | None = None
     if kong_midi_path is not None and kong_midi_path.is_file():
         resolved_midi = kong_midi_path
-    elif work_dir is not None:
-        direct_mid = work_dir / "kong_stage1_corroboration.mid"
-        if direct_mid.is_file():
-            resolved_midi = direct_mid
-        else:
-            cache_ptr = work_dir / "tart_run_tart" / "verified-cache.json"
-            if cache_ptr.is_file():
-                try:
-                    receipt = json.loads(cache_ptr.read_text(encoding="utf-8"))
-                    cand_dir = work_dir / "tart_run_tart" / str(receipt["directory"])
-                    cand_mid = cand_dir / "tart.mid"
-                    if cand_mid.is_file():
-                        resolved_midi = cand_mid
-                except (OSError, KeyError, TypeError, ValueError):
-                    resolved_midi = None
+    elif work_dir is not None and kong_cache_identity:
+        parent = work_dir / "tart_run_tart"
+        try:
+            receipt = json.loads((parent / "verified-cache.json").read_bytes())
+            directory = receipt["directory"]
+            candidate = parent / directory / "tart.mid"
+            if (
+                receipt["identity"] == kong_cache_identity
+                and kong_cache_identity.get("contract") == "tart-tab-cache-v1"
+                and kong_cache_identity.get("audiofret_detector") == "kong"
+                and kong_cache_identity.get("external_midi") is None
+                and directory.startswith("verified-")
+                and Path(directory).name == directory
+                and candidate.resolve().is_relative_to(parent.resolve())
+                and isinstance(receipt["files"]["tart.mid"], str)
+            ):
+                expected_digest = receipt["files"]["tart.mid"]
+                resolved_midi = candidate
+        except (OSError, KeyError, TypeError, ValueError):
+            resolved_midi = None
 
     if resolved_midi is not None:
         try:
             import pretty_midi
 
-            pm = pretty_midi.PrettyMIDI(str(resolved_midi))
+            data = resolved_midi.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if expected_digest is not None and digest != expected_digest:
+                raise ValueError("Kong MIDI does not match its receipt")
+            pm = pretty_midi.PrettyMIDI(BytesIO(data))
             events = sorted(
                 (round(float(n.start), 4), int(n.pitch))
                 for inst in pm.instruments
@@ -68,6 +91,7 @@ def extract_secondary_corroborated_events(
                 return events, {
                     "backend": "kong_stage1_midi",
                     "midi_path": str(resolved_midi),
+                    "midi_sha256": digest,
                     "note_count": len(events),
                 }
         except Exception:
@@ -246,16 +270,7 @@ def transcribe_notes(state: SongState) -> None:
     if is_muscriptor_corr and (
         stage1_prob_fusion or stage1_backend == "muscriptor_lora"
     ):
-        midi_str = corroborator_meta.get("midi_path")
-        cand_midi = (
-            Path(str(midi_str))
-            if midi_str
-            else (work_dir / "missing_corroboration.mid")
-        )
-        if cand_midi.is_file():
-            corr_midi_path = cand_midi
-        else:
-            raise FileNotFoundError("Selected MuScriptor MIDI is missing")
+        corr_midi_path = verified_muscriptor_midi(corroborator_meta)
     if corr_notes:
         print(
             f"[Phase-A Corroboration: {corroborator_meta.get('backend')}] "

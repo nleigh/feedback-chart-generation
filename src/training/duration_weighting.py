@@ -117,12 +117,33 @@ def create_duration_weight_targets(
     return (weighted / np.maximum(count, 1)).astype(np.float32)
 
 
+def weighted_bce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    positive_weight: torch.Tensor,
+    *,
+    focal_gamma: float,
+) -> torch.Tensor:
+    """Apply optional focal modulation while preserving the positive class weights."""
+    losses = F.binary_cross_entropy_with_logits(
+        logits,
+        targets,
+        pos_weight=positive_weight,
+        reduction="none" if focal_gamma else "mean",
+    )
+    if not focal_gamma:
+        return losses
+    error_probability = torch.sigmoid(torch.where(targets.bool(), -logits, logits))
+    return (error_probability.pow(focal_gamma) * losses).mean()
+
+
 def duration_weighted_bce(
     logits: torch.Tensor,
     targets: torch.Tensor,
     weights: torch.Tensor,
     *,
     positive_weight: float,
+    focal_gamma: float = 0.0,
 ) -> torch.Tensor:
     """Reweight only positive BCE terms, retaining every negative gradient."""
     if (
@@ -154,8 +175,9 @@ def duration_weighted_bce(
     values = (
         logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
     )
-    return F.binary_cross_entropy_with_logits(
+    return weighted_bce(
         values,
         targets.to(values.dtype),
-        pos_weight=weights.to(values.dtype) * positive_weight,
+        weights.to(values.dtype) * positive_weight,
+        focal_gamma=focal_gamma,
     )

@@ -520,6 +520,17 @@ class CRNNDataset(Dataset):
         return len(self.indices)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
+        return self.indexed_sample(idx)[1]
+
+    def indexed_sample(
+        self, idx: int
+    ) -> tuple[tuple[str, int, int], tuple[torch.Tensor, ...]]:
+        """Return the resolved recording interval with the tensors read from it."""
+        window = self.window_at(idx)
+        return window, self._read_window(*window)
+
+    def window_at(self, idx: int) -> tuple[str, int, int]:
+        """Resolve a sampler slot, including repeated minority windows."""
         if not self.indices:
             raise IndexError("CRNNDataset index is empty")
         if self.complete_coverage and not 0 <= idx < len(self.indices):
@@ -537,6 +548,12 @@ class CRNNDataset(Dataset):
         else:
             dataset_name, start_idx, end_idx = self.indices[idx % len(self.indices)]
 
+        return dataset_name, start_idx, end_idx
+
+    def _read_window(
+        self, dataset_name: str, start_idx: int, end_idx: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Load and transform one resolved recording interval."""
         with h5py.File(self.h5_path, "r") as h5f:
             features = h5f["features"][dataset_name][start_idx:end_idx]
             labels = h5f["labels"][dataset_name][start_idx:end_idx]

@@ -990,9 +990,10 @@ def discover_roformer_guitar_checkpoint(
     return None
 
 
-def _collect_roformer_stems_map(
+def collect_roformer_stems_map(
     output_paths: list[Path], out_dir: Path
 ) -> dict[str, str]:
+    """Map recognised Roformer outputs to existing absolute stem paths."""
     stems_map: dict[str, str] = {}
     for raw_path in output_paths:
         resolved = raw_path if raw_path.is_file() else (out_dir / raw_path.name)
@@ -1012,6 +1013,7 @@ def separate_guitar_stem_with_roformer_if_available(
     *,
     checkpoint_path: Path | None = None,
     force: bool = False,
+    timeout_seconds: int = 3600,
 ) -> tuple[Path | None, dict[str, object]]:
     """Run BS-RoFormer / Mel-Band RoFormer guitar isolation when installed locally."""
     ckpt = checkpoint_path or discover_roformer_guitar_checkpoint()
@@ -1020,38 +1022,24 @@ def separate_guitar_stem_with_roformer_if_available(
             "backend": "unavailable",
             "reason": "no_local_roformer_guitar_checkpoint",
         }
-    from importlib.metadata import PackageNotFoundError, version
     import json
+    import logging
     import subprocess
     import sys
     from tempfile import TemporaryDirectory
 
     from src.config import get_env
-    from src.pipeline.stem_cache import decoded_digest, file_digest
+    from src.pipeline.stem_cache import (
+        compare_source,
+        file_digest,
+        source_binding,
+        source_record,
+    )
 
     external = get_env("SEPARATOR_PYTHON")
     interpreter = Path(external or sys.executable)
     if external and (not interpreter.is_absolute() or not interpreter.is_file()):
         raise ValueError("SEPARATOR_PYTHON must point to an installed interpreter")
-    if external:
-        package = subprocess.check_output(
-            [
-                str(interpreter),
-                "-I",
-                "-c",
-                "from importlib.metadata import version; print(version('audio-separator'))",
-            ],
-            text=True,
-            timeout=30,
-        ).strip()
-    else:
-        try:
-            package = version("audio-separator")
-        except PackageNotFoundError:
-            return None, {
-                "backend": "unavailable",
-                "reason": "audio_separator_not_installed",
-            }
     src_path = Path(mix_wav).resolve()
     worker = Path(__file__).with_name("separator_worker.py")
     out_dir = Path(output_dir).resolve()
@@ -1059,26 +1047,73 @@ def separate_guitar_stem_with_roformer_if_available(
     receipt = out_dir / "separation.json"
     config = ckpt.with_suffix(".yaml")
 
-    def identity() -> dict[str, str]:
+    def runner() -> dict[str, str]:
+        result = json.loads(
+            subprocess.check_output(
+                [str(interpreter), "-I", str(worker), "--identity"],
+                timeout=30,
+            )
+        )
+        if not isinstance(result, dict) or (
+            result
+            and not all(
+                result.get(key)
+                for key in ("package", "sources", "python", "executable")
+            )
+        ):
+            raise ValueError("Invalid separator identity")
+        return result
+
+    runtime = runner()
+    if not runtime:
+        if external:
+            raise ValueError("SEPARATOR_PYTHON lacks audio-separator")
+        return None, {
+            "backend": "unavailable",
+            "reason": "audio_separator_not_installed",
+        }
+    source = source_record(src_path)
+
+    def identity(environment: dict[str, str]) -> dict[str, object]:
         return dict(
-            pcm=decoded_digest(src_path),
+            pcm=source["pcm_sha256"],
+            model_filename=ckpt.name,
             checkpoint=file_digest(ckpt),
             config=file_digest(config) if config.is_file() else "",
             worker=file_digest(worker),
-            package=package,
+            package=environment.get("package"),
+            runtime=environment,
             interpreter=str(interpreter),
         )
 
-    inputs = identity()
+    inputs = identity(runtime)
     source_info = sf.info(src_path)
 
-    def evidence(paths: dict[str, str]) -> dict[str, str]:
+    def verify_inputs() -> None:
+        if (
+            identity(runner()) != inputs
+            or file_digest(src_path) != source["file_sha256"]
+        ):
+            raise ValueError("Source or separator changed during RoFormer processing")
+
+    def evidence(paths: dict[str, str], directory: Path) -> dict[str, str]:
         required = {"guitar", "vocals", "bass", "drums", "other", "piano"}
         if "guitar" not in paths or (
             "sw" in ckpt.stem.lower() and set(paths) != required
         ):
             raise ValueError("Incomplete RoFormer outputs")
-        for path in paths.values():
+        if len(set(paths.values())) != len(paths):
+            raise ValueError("Duplicate RoFormer outputs")
+        for role, path in paths.items():
+            item = Path(path)
+            if (
+                item.parent != directory
+                or item.resolve(strict=True) != item
+                or item.stat().st_nlink != 1
+                or item.suffix.lower() != ".wav"
+                or collect_roformer_stems_map([item], directory) != {role: path}
+            ):
+                raise ValueError("Invalid RoFormer output binding")
             info = sf.info(path)
             if (
                 info.samplerate != source_info.samplerate
@@ -1092,16 +1127,33 @@ def separate_guitar_stem_with_roformer_if_available(
         return {key: file_digest(path) for key, path in paths.items()}
 
     cached = False
+    reason = "missing or invalid receipt"
     try:
         prior = json.loads(receipt.read_bytes())
-        stems = {k: str(out_dir / Path(v).name) for k, v in prior["files"].items()}
-        cached = (
-            not force
-            and prior["inputs"] == inputs
-            and evidence(stems) == prior["hashes"]
+        stems = prior["files"]
+        compatible, reason = compare_source(
+            source, prior.get("source"), prior.get("source_sha256")
         )
+        if force:
+            reason = "forced"
+        elif compatible:
+            if prior["inputs"] != inputs:
+                reason = "separator changed"
+            elif evidence(stems, out_dir) != prior["hashes"]:
+                reason = "stem changed"
+            else:
+                cached = True
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
-        cached = False
+        reason = "missing or invalid evidence"
+    if cached:
+        verify_inputs()
+    logging.getLogger(__name__).info(
+        "RoFormer cache %s: %s file=%s pcm=%s",
+        "hit" if cached else "miss",
+        reason,
+        source["file_sha256"],
+        source["pcm_sha256"],
+    )
     if not cached:
         with TemporaryDirectory(dir=out_dir) as folder:
             stage = Path(folder)
@@ -1115,25 +1167,35 @@ def separate_guitar_stem_with_roformer_if_available(
                     str(stage),
                 ],
                 check=True,
-                timeout=3600,
+                stdout=subprocess.DEVNULL,
+                timeout=timeout_seconds,
             )
             names = json.loads((stage / "outputs.json").read_bytes())
             outputs = [stage / Path(name).name for name in names]
-            fresh = _collect_roformer_stems_map(outputs, stage)
-            hashes = evidence(fresh)
-            if identity() != inputs:
-                raise ValueError("Source or separator changed during inference")
+            fresh = collect_roformer_stems_map(outputs, stage)
+            hashes = evidence(fresh, stage)
+            verify_inputs()
             stems = {
                 key: str(out_dir / Path(value).name) for key, value in fresh.items()
             }
             staged = stage / "separation.json"
             staged.write_text(
-                json.dumps(dict(inputs=inputs, files=stems, hashes=hashes)),
+                json.dumps(
+                    dict(
+                        inputs=inputs,
+                        files=stems,
+                        hashes=hashes,
+                        source=source,
+                        source_sha256=source_binding(source),
+                    )
+                ),
                 encoding="utf-8",
             )
             receipt.unlink(missing_ok=True)
             for key, value in fresh.items():
                 Path(value).replace(stems[key])
+            if evidence(stems, out_dir) != hashes:
+                raise ValueError("RoFormer outputs changed during publication")
             staged.replace(receipt)
     return Path(stems["guitar"]), dict(
         backend="bs_roformer",
@@ -1141,5 +1203,5 @@ def separate_guitar_stem_with_roformer_if_available(
         cached=cached,
         stems_map=stems,
         outputs=list(stems.values()),
-        separator_version=package,
+        separator_version=runtime["package"],
     )

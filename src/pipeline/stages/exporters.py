@@ -20,7 +20,7 @@ class FeedPakExporter:
         self, bundle: RefinedArrangementBundle, output_dir: Path, config: PipelineConfig
     ) -> ExportArtifact:
         """Write the package using the existing atomic publisher."""
-        from src.ml.tab_note_utils import write_validated_feedpak
+        from src.packaging.feedpak_writer import write_validated_feedpak
 
         path = output_dir / f"{bundle.stem_name}.feedpak"
         write_validated_feedpak(
@@ -44,21 +44,26 @@ class MusicXmlExporter:
     ) -> ExportArtifact:
         """Serialize the finalized lead arrangement to MusicXML."""
         from src.ml.chart_arrangement_enhancer import export_musicxml
+        from src.formatting.musicxml_report import publish_musicxml
+        from src.models.chord_events import flatten_chord_notes
 
         lead = bundle.arrangements[0]
+        notes = flatten_chord_notes(lead)
         path = output_dir / f"{bundle.stem_name}.musicxml"
-        path.write_text(
+        diagnostics = publish_musicxml(
+            path,
             export_musicxml(
-                lead["notes"],
+                notes,
                 bundle.beats,
                 title=bundle.title,
                 artist=bundle.artist,
                 open_midi=lead["open_midi"],
                 meter_map=bundle.meter,
             ),
-            encoding="utf-8",
+            notes,
+            lead["open_midi"],
         )
-        return ExportArtifact(self.name, path)
+        return ExportArtifact(self.name, path, diagnostics)
 
 
 class GuitarProExporter:

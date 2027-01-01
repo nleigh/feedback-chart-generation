@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytorch_lightning as pl
 import torch
@@ -15,11 +15,15 @@ import yaml
 from pytorch_lightning.callbacks import Callback, EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader
 
+if TYPE_CHECKING:
+    from src.training.crnn_exposure import WindowExposure
+
 # Add project root to path
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.models.tuning import STANDARD_OPEN_MIDI  # noqa: E402
 from src.models.crnn_contract import canonical_sha256, file_sha256  # noqa: E402
 from src.orchestration.training_headroom import require_training_headroom  # noqa: E402
 from src.orchestration.training_reservation import reserve_training_gpu  # noqa: E402
@@ -48,6 +52,22 @@ logging.basicConfig(
 logger = logging.getLogger("train_crnn")
 
 
+class _ObservedCRNN(CRNNLightningModule):
+    train_exposure: WindowExposure
+    val_exposure: WindowExposure
+
+    def training_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
+        loss = super().training_step(batch["samples"], batch_idx)
+        self.train_exposure.observe(batch)
+        return loss
+
+    def validation_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
+        loss = super().validation_step(batch["samples"], batch_idx)
+        if not self.trainer.sanity_checking:
+            self.val_exposure.observe(batch)
+        return loss
+
+
 class TelemetryTrackerCallback(Callback):
     """Callback to record per-epoch metrics, duration, and VRAM telemetry."""
 
@@ -67,6 +87,14 @@ class TelemetryTrackerCallback(Callback):
     ) -> None:
         if trainer.sanity_checking:
             return
+        if isinstance(pl_module, _ObservedCRNN):
+            self.run_manifest.hyperparameters["observed_epochs"].append(
+                {
+                    "epoch": trainer.current_epoch,
+                    "train": pl_module.train_exposure.finish(),
+                    "val": pl_module.val_exposure.finish(),
+                }
+            )
         duration = (
             time.time() - self._epoch_start_time if self._epoch_start_time > 0 else 0.0
         )
@@ -166,6 +194,7 @@ def run_training(
     attack_ranking_margin: float = 0.0,
     cover_training_tails: bool = False,
     duration_weighting: bool = False,
+    focal_gamma: float = 0.0,
 ) -> dict[str, Any]:
     """Execute reproducible CRNN training run with manifest logging.
 
@@ -197,6 +226,7 @@ def run_training(
         onset_threshold: Onset decision threshold.
         onset_loss_weight: Weight for onset loss.
         fret_loss_weight: Weight for fret loss.
+        focal_gamma: Optional focusing exponent for fret and auxiliary BCE.
         precision: Trainer precision.
         compile_model: Whether to compile model with torch.compile.
         freeze_cnn: Whether to freeze CNN encoder.
@@ -222,6 +252,8 @@ def run_training(
         validate_attack_ranking_policy,
     )
     from src.training.duration_exposure import configure_duration_weights
+    from src.training.crnn_exposure import TracedWindows, WindowExposure
+    from src.utils.atomic_io import write_json_atomic
     from src.training.duration_weighting import DURATION_WEIGHT_VERSION
     from src.training.note_attack_targets import NOTE_ATTACK_CONTRACT_VERSION
 
@@ -304,22 +336,24 @@ def run_training(
         )
 
     num_workers = 0 if verify_run or sys.platform == "win32" else workers
+    training_windows = TracedWindows(train_ds, train_names)
+    validation_windows = TracedWindows(val_ds, val_names)
     train_loader = DataLoader(
-        train_ds,
+        training_windows,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=accelerator == "gpu",
     )
     val_loader = DataLoader(
-        val_ds,
+        validation_windows,
         batch_size=1,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=accelerator == "gpu",
     )
 
-    model = CRNNLightningModule(
+    model = _ObservedCRNN(
         learning_rate=learning_rate,
         compile_model=compile_model,
         freeze_cnn=freeze_cnn,
@@ -328,6 +362,7 @@ def run_training(
         onset_threshold=onset_threshold,
         onset_loss_weight=onset_loss_weight,
         fret_loss_weight=fret_loss_weight,
+        focal_gamma=focal_gamma,
         auxiliary_role=auxiliary_role,
         auxiliary_positive_weight=auxiliary_positive_weight,
         fret_ranking_weight=fret_ranking_weight,
@@ -344,6 +379,11 @@ def run_training(
     )
 
     training_batch_limit = 5 if verify_run else None
+    model.train_exposure = WindowExposure(
+        training_windows,
+        training_batch_limit * batch_size if training_batch_limit else None,
+    )
+    model.val_exposure = WindowExposure(validation_windows, 2 if verify_run else None)
     run_id = f"crnn-{uuid.uuid4().hex[:8]}"
     manifest = RunManifest(
         run_id=run_id,
@@ -359,6 +399,7 @@ def run_training(
             "evaluation_manifest_path": str(Path(evaluation_manifest_path).resolve()),
             "training_balance": train_ds.balance,
             "training_sampling_plan": train_ds.sampling_plan,
+            "observed_epochs": [],
             "training_shuffle": True,
             "training_execution_scope": "first_five_batches_smoke_test"
             if verify_run
@@ -380,6 +421,7 @@ def run_training(
             "auxiliary_positive_weight": auxiliary_positive_weight,
             "onset_loss_weight": onset_loss_weight,
             "fret_loss_weight": fret_loss_weight,
+            "focal_gamma": focal_gamma,
             "fret_ranking_weight": fret_ranking_weight,
             "attack_loss_weight": attack_loss_weight,
             "attack_positive_weight": attack_positive_weight,
@@ -420,7 +462,7 @@ def run_training(
             "pitch_ranking_weight": pitch_ranking_weight,
             "pitch_presence_weight": pitch_presence_weight,
             "pitch_presence_contract": PITCH_PRESENCE_VERSION,
-            "pitch_presence_open_midi": [40, 45, 50, 55, 59, 64],
+            "pitch_presence_open_midi": list(STANDARD_OPEN_MIDI),
             "pitch_ranking_open_midi": pitch_ranking_open_midi,
             "checkpoint_io": "local-streaming-atomic-v1",
             "training_onset_targets": train_ds.onset_target_report,
@@ -488,24 +530,32 @@ def run_training(
     logger.info("Starting PyTorch Lightning Trainer...")
     trainer.fit(model, train_loader, val_loader)
 
+    observed = manifest.hyperparameters["observed_epochs"]
+    if (
+        not observed
+        or len(observed) != len(manifest.epoch_history)
+        or trainer.interrupted
+    ):
+        raise ValueError("Incomplete CRNN execution history")
     verify_manifest(h5_p, admitted)
     training_sources_path = None
     best_checkpoint = checkpoint_callback.best_model_path
-    if best_checkpoint and Path(best_checkpoint).exists():
+    if save_top_k and (not best_checkpoint or not Path(best_checkpoint).is_file()):
+        raise ValueError("Missing selected CRNN checkpoint")
+    if best_checkpoint:
         manifest.best_checkpoint_path = str(Path(best_checkpoint).resolve())
         manifest.best_checkpoint_sha256 = compute_checkpoint_sha256(best_checkpoint)
         manifest.best_val_f1_frets = float(checkpoint_callback.best_model_score or 0.0)
         training_sources_path = (
             Path(best_checkpoint).resolve().with_suffix(".sources.json")
         )
-        training_sources_path.write_text(
-            json.dumps(
-                checkpoint_source_evidence(admitted, best_checkpoint),
-                indent=2,
-                allow_nan=False,
-            )
-            + "\n",
-            encoding="utf-8",
+        evidence = checkpoint_source_evidence(admitted, best_checkpoint)
+        if evidence["checkpoint_sha256"] != manifest.best_checkpoint_sha256:
+            raise ValueError("CRNN checkpoint changed during publication")
+        evidence["observed_epochs"] = observed
+        evidence["verification_run"] = verify_run
+        write_json_atomic(
+            training_sources_path, evidence, allow_nan=False, trailing_newline=True
         )
         manifest.hyperparameters["training_sources_path"] = str(training_sources_path)
         manifest.hyperparameters["training_sources_sha256"] = file_sha256(
@@ -528,7 +578,7 @@ def run_training(
     }
 
 
-def main() -> None:
+def main(*, runner: Callable[..., Any] | None = None) -> None:
     """Main CLI entrypoint for CRNN training."""
     parser = argparse.ArgumentParser(description="Train the GuitarTab CRNN Model.")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML config.")
@@ -541,6 +591,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--positive-weight", type=float, default=None)
+    parser.add_argument("--focal-gamma", type=float, default=None)
     parser.add_argument("--checkpoint-dir", type=str, default=None)
     parser.add_argument("--manifest-path", type=str, default=None)
     parser.add_argument("--evaluation-manifest", type=str, default=None)
@@ -596,7 +647,8 @@ def main() -> None:
         or str(Path(chk_dir) / "run_manifest.json")
     )
 
-    run_training(
+    train = run_training if runner is None else runner
+    train(
         h5_path=h5_path,
         epochs=epochs,
         batch_size=batch_size,
@@ -608,6 +660,9 @@ def main() -> None:
         onset_threshold=tr_cfg.get("onset_threshold", 0.5),
         onset_loss_weight=tr_cfg.get("onset_loss_weight", 1.0),
         fret_loss_weight=tr_cfg.get("fret_loss_weight", 1.0),
+        focal_gamma=args.focal_gamma
+        if args.focal_gamma is not None
+        else tr_cfg.get("focal_gamma", 0.0),
         auxiliary_role=tr_cfg.get("auxiliary_role", "string_occupancy"),
         auxiliary_positive_weight=tr_cfg.get("auxiliary_positive_weight"),
         fret_ranking_weight=tr_cfg.get("fret_ranking_weight", 0.0),

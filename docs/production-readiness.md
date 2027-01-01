@@ -43,6 +43,17 @@ The upstream package can fetch its model catalogue on first use. The check gener
 
 ## Review and retention
 
+After a restart, Studio can recover a finished job when the saved output
+checkpoint, FeedPak, requested companion scores and conversion reports
+still agree. An interrupted job without verified outputs can require manual
+cleanup. Check its status before submitting the audio again.
+
+If a damaged receipt blocks archival, stop the service and preview
+`python -m src.pipeline.job_retention JOB_DIRECTORY --quarantine NAME`
+with the affected receipt filename. Inspect the reported digest before
+adding `--apply-offline`. Use `--undo-quarantine NAME` to preview a reversal.
+Keep the original evidence until the job has been reconciled.
+
 Run `python -m scripts.publish_reviewed_chart --help` to publish an approved final revision. The plan contains the relative feedpak, report and requested local or frontier receipt filenames, their matching fields suffixed with `_sha256`, the reviewer and the decision `playtest`. Pass the independently recorded plan digest. Local evidence must name the model, identify the package digest, have no unresolved cases and cover all requested passes. A report of observed counts alone does not qualify.
 
 With the service stopped, `python -m src.pipeline.job_retention JOB_DIRECTORY` previews old terminal metadata eligible for archival. It keeps at least 100 recent settled records per owner and skips pending cleanup. Add `--apply-offline` to move those records into the archive. No audio or chart artifacts are removed.

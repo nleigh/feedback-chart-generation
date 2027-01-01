@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { stringLabel } from '../utils/studioHelpers';
 
 const STRING_COLORS = [
   '#e74c3c',
@@ -9,10 +10,9 @@ const STRING_COLORS = [
   '#9b59b6',
 ];
 
-const STRING_LABELS = ['E2', 'A2', 'D3', 'G3', 'B3', 'e4'];
-
 export default function InteractiveTabCanvas({
   notes = [],
+  openMidi,
   beats = [],
   anchors = [],
   duration = 60,
@@ -31,6 +31,7 @@ export default function InteractiveTabCanvas({
   const [dragState, setDragState] = useState(null);
   const dragRef = useRef(null);
 
+  const stringCount = openMidi?.length === 4 ? 4 : 6;
   const labelWidth = 54;
   const topPad = 28;
   const bottomPad = 24;
@@ -59,9 +60,9 @@ export default function InteractiveTabCanvas({
   );
 
   const stringToY = useCallback((stringIdx, height) => {
-    const rowH = (height - topPad - bottomPad) / 6;
-    return topPad + (5 - stringIdx) * rowH + rowH * 0.5;
-  }, []);
+    const rowH = (height - topPad - bottomPad) / stringCount;
+    return topPad + (stringCount - 1 - stringIdx) * rowH + rowH * 0.5;
+  }, [stringCount]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -147,10 +148,10 @@ export default function InteractiveTabCanvas({
       ctx.fillText(`f${anc.fret}-${anc.fret + (anc.width || 4) - 1}`, ax + 2, height - 8);
     });
 
-    for (let s = 0; s < 6; s += 1) {
+    for (let s = 0; s < stringCount; s += 1) {
       const y = stringToY(s, height);
       ctx.strokeStyle = `${STRING_COLORS[s]}44`;
-      ctx.lineWidth = 1.5 + (5 - s) * 0.25;
+      ctx.lineWidth = 1.5 + (stringCount - 1 - s) * 0.25;
       ctx.beginPath();
       ctx.moveTo(labelWidth, y);
       ctx.lineTo(width - 14, y);
@@ -160,7 +161,7 @@ export default function InteractiveTabCanvas({
       ctx.font = '700 12px JetBrains Mono, monospace';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(STRING_LABELS[s], labelWidth - 10, y);
+      ctx.fillText(stringLabel(s, openMidi), labelWidth - 10, y);
     }
 
     visibleNotes.forEach((n) => {
@@ -250,6 +251,8 @@ export default function InteractiveTabCanvas({
     currentTime,
     dragState,
     labelMode,
+    openMidi,
+    stringCount,
     propagatedWindows,
     region,
     selectedNoteIds,

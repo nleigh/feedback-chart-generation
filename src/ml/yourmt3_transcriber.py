@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+from importlib import metadata
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import types
 from typing import Any
@@ -15,11 +18,53 @@ import torch
 
 from src.audio.multimodal_stem_fusion import phase_safe_stereo_to_mono
 from src.config import resolve_model_search_dirs
+from src.utils.hashing import file_sha256
 
 DEFAULT_YOURMT3_SEARCH_DIRS: tuple[Path, ...] = resolve_model_search_dirs("yourmt3")
 GUITAR_GM_PROGRAMS: frozenset[int] = frozenset(range(24, 32))
 
-_ADAPTER_CACHE: dict[tuple[str, str], Any] = {}
+_ADAPTER_CACHE: dict[tuple[str, str], tuple[str, Any]] = {}
+_ADAPTER_LOCK = threading.RLock()
+
+
+def yourmt3_runtime() -> dict[str, Any] | None:
+    """Identify the installed adapter, decoder and phase-safe preprocessing."""
+    try:
+        import mt3_infer
+
+        root = Path(mt3_infer.__file__).resolve().parent
+        digest = hashlib.sha256()
+        if not (root / "adapters" / "yourmt3.py").is_file():
+            return None
+        for path in sorted(root.rglob("*")):
+            if path.suffix in {".py", ".json", ".yaml", ".yml"}:
+                digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+                digest.update(bytes.fromhex(file_sha256(path)))
+        return {
+            "adapter_sha256": digest.hexdigest(),
+            "wrapper_sha256": file_sha256(__file__),
+            "downmix_sha256": file_sha256(
+                Path(__file__).parents[1] / "audio" / "multimodal_stem_fusion.py"
+            ),
+            "device": "cuda" if torch.cuda.is_available() else "cpu",
+            "libsndfile": sf.__libsndfile_version__,
+            "packages": {
+                name: metadata.version(name)
+                for name in (
+                    "mt3-infer",
+                    "torch",
+                    "transformers",
+                    "numpy",
+                    "soundfile",
+                    "pretty-midi",
+                    "mido",
+                    "scipy",
+                    "librosa",
+                )
+            },
+        }
+    except (ImportError, OSError, TypeError):
+        return None
 
 
 def discover_yourmt3_checkpoint(
@@ -222,25 +267,32 @@ def load_yourmt3_adapter(
     resolved_device = (
         ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     )
-    cache_key = (str(ckpt.resolve()), resolved_device)
-    if cache_key in _ADAPTER_CACHE:
-        return _ADAPTER_CACHE[cache_key]
+    with _ADAPTER_LOCK:
+        cache_key = (str(ckpt.absolute()), resolved_device)
+        digest = file_sha256(ckpt)
+        if cache_key in _ADAPTER_CACHE:
+            if _ADAPTER_CACHE[cache_key][0] == digest:
+                return _ADAPTER_CACHE[cache_key][1]
+            del _ADAPTER_CACHE[cache_key]
 
-    _install_yourmt3_transformers_compat()
-    from mt3_infer.adapters.yourmt3 import YourMT3Adapter
+        _install_yourmt3_transformers_compat()
+        from mt3_infer.adapters.yourmt3 import YourMT3Adapter
 
-    adapter = YourMT3Adapter(model_key="yptf_moe_nops")
-    adapter.load_model(checkpoint_path=str(ckpt), device=resolved_device)
-    _patch_yourmt3_t5_attention_blocks(adapter.model)
-    _ADAPTER_CACHE[cache_key] = adapter
-    return adapter
+        adapter = YourMT3Adapter(model_key="yptf_moe_nops")
+        adapter.load_model(checkpoint_path=str(ckpt), device=resolved_device)
+        _patch_yourmt3_t5_attention_blocks(adapter.model)
+        if file_sha256(ckpt) != digest:
+            raise ValueError("YourMT3+ checkpoint changed during loading")
+        _ADAPTER_CACHE[cache_key] = (digest, adapter)
+        return adapter
 
 
 def unload_yourmt3_model() -> None:
     """Unload any cached YourMT3+ adapter and release GPU VRAM."""
-    _ADAPTER_CACHE.clear()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    with _ADAPTER_LOCK:
+        _ADAPTER_CACHE.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _deduplicate_yourmt3_notes(

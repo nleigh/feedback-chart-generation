@@ -30,6 +30,11 @@ class JobState(BaseModel):
     job_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     owner_id: str
     request_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    attempt_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    cancellation_pending: bool = False
+    artifact_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    export_sha256: dict[str, str] = Field(default_factory=dict)
+    interchange_sha256: dict[str, str] = Field(default_factory=dict)
     status: JobStatus = JobStatus.PENDING
     source_name: str
     source_kind: str

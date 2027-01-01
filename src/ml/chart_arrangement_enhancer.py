@@ -10,6 +10,9 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from src.formatting.interchange_techniques import slide_destinations
+from src.models.technique_flags import expanded_techniques
+from src.models.tuning import base_open_midi
 from src.ml.biomechanical_decoder import (
     directional_physical_fret_distance,
     physical_fret_distance,
@@ -1398,11 +1401,16 @@ def export_musicxml(
     open_midi: list[int] | tuple[int, ...] = STANDARD_OPEN_MIDI,
     meter_map: dict[str, Any] | None = None,
 ) -> str:
-    """Export a 6-string Guitar Tablature MusicXML 4.0 document for Guitar Pro / MuseScore."""
+    """Export four-string bass or six-string guitar tablature as MusicXML 4.0."""
+    strings = len(open_midi)
+    if strings not in (4, 6):
+        raise ValueError("MusicXML requires four or six open strings")
     ordered = sorted(
         (dict(n) for n in notes),
         key=lambda x: (_note_time(x), _note_string(x), _note_fret(x)),
     )
+    slides = slide_destinations(ordered)
+    destinations = set(slides.values())
     score = ET.Element("score-partwise", {"version": "4.0"})
     work = ET.SubElement(score, "work")
     ET.SubElement(work, "work-title").text = str(title)
@@ -1412,11 +1420,15 @@ def export_musicxml(
 
     part_list = ET.SubElement(score, "part-list")
     sp = ET.SubElement(part_list, "score-part", {"id": "P1"})
-    ET.SubElement(sp, "part-name").text = "Lead Guitar (Tab)"
+    ET.SubElement(sp, "part-name").text = (
+        "Bass (Tab)" if strings == 4 else "Lead Guitar (Tab)"
+    )
+
+    from src.formatting.meter import MAX_GRID_PULSES, signature_pair
 
     part = ET.SubElement(score, "part", {"id": "P1"})
     base_meter = (
-        max(2, min(6, int(meter_map.get("base_meter", 4))))
+        max(2, min(MAX_GRID_PULSES, int(meter_map.get("base_meter", 4))))
         if isinstance(meter_map, dict)
         else 4
     )
@@ -1425,44 +1437,61 @@ def export_musicxml(
         for idx, b in enumerate(beats or [])
         if isinstance(b, dict) and int(b.get("measure", 0)) > 0
     ]
+    signatures = sorted(
+        (float(e.get("time", 0)), pair)
+        for e in (meter_map or {}).get("time_signature_events", [])
+        if (pair := signature_pair(e, base_meter=base_meter)) is not None
+    )
     measure_times: list[float] = []
     measure_beats: list[int] = []
-    if len(db_indices) >= 2 and beats is not None:
+    if db_indices and beats is not None and len(beats) >= 2:
         if float(beats[db_indices[0]]["time"]) > 0.05:
             pickup_count = (
-                max(1, min(6, db_indices[0])) if db_indices[0] > 0 else base_meter
+                max(1, min(MAX_GRID_PULSES, db_indices[0]))
+                if db_indices[0] > 0
+                else base_meter
             )
             measure_times.append(0.0)
             measure_beats.append(pickup_count)
         for k, db_idx in enumerate(db_indices):
-            measure_times.append(float(beats[db_idx]["time"]))
+            measure_times.append(float(beats[db_idx]["time"]) if measure_times else 0.0)
             if k + 1 < len(db_indices):
                 span = db_indices[k + 1] - db_idx
-                bar_len = base_meter if span <= 1 else max(2, min(6, span))
+                bar_len = (
+                    base_meter if span <= 1 else max(2, min(MAX_GRID_PULSES, span))
+                )
             else:
                 rem = len(beats) - db_idx
-                bar_len = base_meter if rem < base_meter else max(2, min(6, rem))
+                active_meter = next(
+                    (
+                        pair[0]
+                        for when, pair in reversed(signatures)
+                        if when <= measure_times[-1] + 1e-5
+                    ),
+                    measure_beats[-1] if k else base_meter,
+                )
+                bar_len = min(MAX_GRID_PULSES, max(active_meter, rem))
             measure_beats.append(bar_len)
-    else:
-        max_t = max((_note_time(n) + _note_dur(n) for n in ordered), default=4.0)
-        bar_sec = 0.5 * float(base_meter)
-        n_bars = int(math.ceil(max_t / bar_sec)) + 1
-        measure_times = [float(i * bar_sec) for i in range(n_bars)]
-        measure_beats = [base_meter] * n_bars
-    measure_times.append(
-        max(
-            measure_times[-1]
-            + 0.5 * float(measure_beats[-1] if measure_beats else base_meter),
-            max((_note_time(n) + _note_dur(n) for n in ordered), default=2.0) + 0.5,
+        last = float(beats[-1]["time"])
+        step = last - float(beats[-2]["time"])
+        measure_times.append(
+            max(
+                last + step * (measure_beats[-1] - rem + 1),
+                max((_note_time(n) + _note_dur(n) for n in ordered), default=last),
+                last + 1e-6,
+            )
         )
-    )
+    else:
+        max_t = max(
+            (_note_time(n) + max(_note_dur(n), 1e-6) for n in ordered), default=0.0
+        )
+        bar_sec = 0.5 * float(base_meter)
+        n_bars = max(1, math.ceil((max_t - 1e-8) / bar_sec))
+        measure_times = [i * bar_sec for i in range(n_bars + 1)]
+        measure_beats = [base_meter] * n_bars
 
     step_names = ("C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B")
     alter_vals = (0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0)
-    signatures = sorted(
-        (float(e.get("time", 0)), int(e.get("denominator", 4)))
-        for e in (meter_map or {}).get("time_signature_events", [])
-    )
     previous_signature: tuple[int, int] | None = None
 
     for m_idx in range(len(measure_times) - 1):
@@ -1471,7 +1500,8 @@ def export_musicxml(
             measure_beats[m_idx] if m_idx < len(measure_beats) else base_meter
         )
         denominator = next(
-            (d for when, d in reversed(signatures) if when <= t0 + 1e-5), 4
+            (pair[1] for when, pair in reversed(signatures) if when <= t0 + 1e-5),
+            signatures[0][1][1] if signatures else 4,
         )
         if denominator not in (1, 2, 4, 8, 16):
             raise ValueError("Unsupported MusicXML beat unit")
@@ -1486,8 +1516,8 @@ def export_musicxml(
             ET.SubElement(clef, "sign").text = "TAB"
             ET.SubElement(clef, "line").text = "5"
             sd = ET.SubElement(attrs, "staff-details")
-            ET.SubElement(sd, "staff-lines").text = "6"
-            for s_idx in range(min(6, len(open_midi))):
+            ET.SubElement(sd, "staff-lines").text = str(strings)
+            for s_idx in range(strings):
                 st = ET.SubElement(sd, "staff-tuning", {"line": str(s_idx + 1)})
                 p_open = int(open_midi[s_idx])
                 ET.SubElement(st, "tuning-step").text = step_names[p_open % 12]
@@ -1505,14 +1535,14 @@ def export_musicxml(
         total_divs = 16 * beats_in_bar // denominator
         div_sec = max(1e-6, (t1 - t0) / total_divs)
         spans = []
-        for note in ordered:
+        for source_index, note in enumerate(ordered):
             onset = _note_time(note)
             release = onset + max(_note_dur(note), 1e-6)
-            if onset >= t1 or release <= t0:
+            if onset >= t1 - 1e-8 or release <= t0 + 1e-8:
                 continue
             start = max(0, min(total_divs - 1, round((onset - t0) / div_sec)))
             stop = max(start + 1, min(total_divs, round((release - t0) / div_sec)))
-            spans.append((start, stop, note))
+            spans.append((start, stop, source_index))
         edges = sorted(
             {0, total_divs}
             | {tick for start, stop, _ in spans for tick in (start, stop)}
@@ -1528,11 +1558,14 @@ def export_musicxml(
                 rest = ET.SubElement(m_el, "note")
                 ET.SubElement(rest, "rest")
                 ET.SubElement(rest, "duration").text = str(slot_divs)
-            for n_i, (start, stop, n) in enumerate(active):
+            for n_i, (start, stop, source_index) in enumerate(active):
+                n = ordered[source_index]
                 t_n = _note_time(n)
                 d_n = _note_dur(n)
                 s_n = _note_string(n)
                 f_n = _note_fret(n)
+                if not 0 <= s_n < strings:
+                    raise ValueError("MusicXML string outside the supplied tuning")
                 p_n = _note_midi(n, open_midi)
                 n_el = ET.SubElement(m_el, "note")
                 if n_i > 0:
@@ -1546,9 +1579,9 @@ def export_musicxml(
                 ET.SubElement(n_el, "duration").text = str(slot_divs)
 
                 ties = []
-                if start < cursor_div or t_n < t0:
+                if start < cursor_div or (m_idx and t_n < t0 - 1e-8):
                     ties.append("stop")
-                if stop > end_div or t_n + d_n > t1 + 1e-8:
+                if stop > end_div or t_n + max(d_n, 1e-6) > t1 + 1e-8:
                     ties.append("start")
                 for kind in ties:
                     ET.SubElement(n_el, "tie", {"type": kind})
@@ -1556,13 +1589,13 @@ def export_musicxml(
                 for kind in ties:
                     ET.SubElement(notations, "tied", {"type": kind})
                 tech_el = ET.SubElement(notations, "technical")
-                # MusicXML string numbering is 1 (high E) to 6 (low E)
-                ET.SubElement(tech_el, "string").text = str(6 - s_n)
+                xml_string = str(strings - s_n)
+                ET.SubElement(tech_el, "string").text = xml_string
                 ET.SubElement(tech_el, "fret").text = str(f_n)
                 ET.SubElement(
                     tech_el, "other-technical"
                 ).text = f"t={t_n:.4f};d={d_n:.4f}"
-                techs = set() if "stop" in ties else set(n.get("techniques") or [])
+                techs = set() if "stop" in ties else set(expanded_techniques(n))
                 if "hammer_on" in techs:
                     ET.SubElement(tech_el, "hammer-on", {"type": "start"}).text = "H"
                 if "pull_off" in techs:
@@ -1570,10 +1603,19 @@ def export_musicxml(
                 if "bend" in techs:
                     bend_el = ET.SubElement(tech_el, "bend")
                     ET.SubElement(bend_el, "bend-alter").text = str(
-                        float(n.get("bend_value", 1.0))
+                        float(n.get("bend_value", n.get("bn", 1.0)))
                     )
-                if "slide" in techs:
-                    ET.SubElement(notations, "slide", {"type": "start"})
+                if "stop" not in ties:
+                    if source_index in destinations:
+                        ET.SubElement(
+                            notations, "slide", {"type": "stop", "number": xml_string}
+                        )
+                    if source_index in slides:
+                        ET.SubElement(
+                            notations,
+                            "slide",
+                            {"type": "start", "number": xml_string},
+                        )
 
     ET.indent(score, space="  ")
     return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(
@@ -1593,7 +1635,20 @@ def import_and_align_external_tab(
     path = Path(xml_path)
     tree = ET.parse(path)
     root = tree.getroot()
-    open_midi = list(STANDARD_OPEN_MIDI)
+    staff = root.find("./part/measure/attributes/staff-details")
+    strings = 4 if staff is not None and staff.findtext("staff-lines") == "4" else 6
+    open_midi = list(base_open_midi(strings))
+    if staff is not None:
+        for tuning in staff.findall("staff-tuning"):
+            index = int(tuning.get("line", "0")) - 1
+            step = tuning.findtext("tuning-step", "")
+            octave = tuning.findtext("tuning-octave")
+            if 0 <= index < strings and step in tuple("ABCDEFG") and octave is not None:
+                open_midi[index] = (
+                    12 * (int(octave) + 1)
+                    + "C D EF G A B".index(step)
+                    + int(tuning.findtext("tuning-alter", "0"))
+                )
     capo = 0
     raw_notes: list[dict[str, Any]] = []
 
@@ -1619,7 +1674,7 @@ def import_and_align_external_tab(
                     if n_el.find("chord") is None:
                         cur_time += dur_divs * 0.125
                     continue
-                s0 = max(0, min(5, 6 - int(s_el.text)))
+                s0 = max(0, min(strings - 1, strings - int(s_el.text)))
                 f0 = max(0, min(24, int(f_el.text)))
                 t_attr = n_el.attrib.get("timestamp")
                 d_attr = n_el.attrib.get("durationSec")

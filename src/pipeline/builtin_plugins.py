@@ -10,6 +10,7 @@ from pathlib import Path
 from shutil import which
 from typing import Any
 
+from src.audio.stem_fission_runner import available as stem_fission_available
 from src.config import resolve_models_dir, resolve_tart_trial
 from src.pipeline.registry import PipelineRegistry
 from src.utils.model_bootstrap import MODEL_SPECS
@@ -78,6 +79,14 @@ def register_builtins(registry: PipelineRegistry) -> None:
         _factory("separation", "RoformerSeparator"),
         description="BS-Roformer",
         readiness=lambda: (_has("bs_roformer_sw") and _separator_runtime()),
+    )
+    registry.register_separator(
+        "stem_fission",
+        _factory("separation", "StemFissionSeparator"),
+        description="Stem Fission Large (highest) + BS-Roformer",
+        readiness=lambda: stem_fission_available()
+        and _has("bs_roformer_sw")
+        and _separator_runtime(),
     )
     registry.register_separator(
         "htdemucs_6s",

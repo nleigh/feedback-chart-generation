@@ -5,14 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 from typing import Any
+from zipfile import BadZipFile
 
 import numpy as np
 import soundfile as sf
@@ -32,9 +35,11 @@ from src.ml.yourmt3_transcriber import (
     is_yourmt3_available,
     transcribe_guitar_with_yourmt3,
     unload_yourmt3_model,
+    yourmt3_runtime,
 )
-from src.config import resolve_models_dir
+from src.config import get_env, resolve_models_dir
 from src.models.crnn_contract import file_sha256
+from src.utils.midi_timing import normalize_conductor_tempos
 
 DEFAULT_MUSCRIPTOR_MODEL = "large"
 DEFAULT_MUSCRIPTOR_LORA = (
@@ -84,14 +89,138 @@ def _file_identity(path: Path) -> dict[str, Any]:
     }
 
 
-def _write_corroboration_cache(path: Path, notes: list[dict], meta: dict) -> None:
+def _uvx_version() -> str:
+    version = get_env("MUSCRIPTOR_UVX_VERSION")
+    if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("MUSCRIPTOR_UVX_VERSION requires an exact X.Y.Z version")
+    return version
+
+
+def _runner_identity() -> dict[str, Any] | None:
+    """Disable reuse when the external command's implementation is unresolved."""
+    uvx = shutil.which("uvx")
+    command = uvx or shutil.which("muscriptor")
+    if not command:
+        return None
+    path = Path(command)
+    try:
+        wrapper = {
+            "dispatcher": file_sha256(__file__),
+            "downmix": file_sha256(
+                Path(__file__).parents[1] / "audio" / "multimodal_stem_fusion.py"
+            ),
+            "timing": file_sha256(
+                Path(__file__).parents[1] / "utils" / "midi_timing.py"
+            ),
+        }
+        if uvx:
+            version = _uvx_version()
+            return (
+                dict(
+                    uvx=_file_identity(path),
+                    version=version,
+                    backend="cu128",
+                    wrapper=wrapper,
+                )
+                if version
+                else None
+            )
+        root = path.parent.parent
+        packages = [
+            p for p in root.glob("lib/python*/site-packages/muscriptor") if p.is_dir()
+        ]
+        windows = root / "Lib/site-packages/muscriptor"
+        if windows.is_dir():
+            packages.append(windows)
+        if len(packages) != 1 or not (packages[0] / "transcription_model.py").is_file():
+            return None
+        return dict(
+            executable=_file_identity(path),
+            wrapper=wrapper,
+            modules={
+                p.relative_to(packages[0]).as_posix(): file_sha256(p)
+                for p in packages[0].rglob("*.py")
+            },
+        )
+    except OSError:
+        return None
+
+
+def _model_identity(model: str) -> dict[str, Any] | None:
+    def checkpoint(path: Path) -> dict[str, Any]:
+        config = path.with_name("config.json")
+        return dict(
+            _file_identity(path),
+            config_sha256=file_sha256(config) if config.is_file() else None,
+        )
+
+    direct = Path(model)
+    if direct.is_file():
+        return checkpoint(direct)
+    repo = _hf_cache_root() / f"models--MuScriptor--muscriptor-{model.lower()}"
+    ref = repo / "refs" / "main"
+    if ref.is_file():
+        revision = ref.read_text(encoding="utf-8").strip()
+        weights = repo / "snapshots" / revision / "model.safetensors"
+        if weights.is_file():
+            return dict(checkpoint(weights), revision=revision)
+    return None
+
+
+def _fingerprint(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _read_cache(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_bytes())
+        if not isinstance(payload, dict):
+            return {}
+        expected = payload.pop("payload_sha256", None)
+        if expected and expected == _fingerprint(payload):
+            return payload
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _write_cache(path: Path, payload: dict[str, Any]) -> None:
+    payload = json.loads(json.dumps(payload))
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
         staged = Path(work) / path.name
         staged.write_text(
-            json.dumps({"notes": notes, "meta": meta}, indent=2), encoding="utf-8"
+            json.dumps(dict(payload, payload_sha256=_fingerprint(payload)), indent=2),
+            encoding="utf-8",
         )
         staged.replace(path)
+
+
+def _read_notes(
+    path: Path, identity: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    payload = _read_cache(path)
+    notes, meta = payload.get("notes"), payload.get("meta")
+    if (
+        isinstance(notes, list)
+        and isinstance(meta, dict)
+        and _fingerprint(meta.get("cache_identity")) == _fingerprint(identity)
+    ):
+        return notes, dict(meta, cached=True)
+    return None
+
+
+def _audio_identity(audio: str | Path | np.ndarray, rate: int | None) -> dict[str, Any]:
+    if isinstance(audio, (str, Path)):
+        return _file_identity(Path(audio))
+    if rate is None:
+        raise ValueError("sample_rate is required when passing a numpy array")
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    return dict(
+        rate=rate,
+        shape=samples.shape,
+        sha256=hashlib.sha256(samples.tobytes()).hexdigest(),
+    )
 
 
 def write_muscriptor_input_midi(
@@ -114,7 +243,10 @@ def write_muscriptor_input_midi(
         )
     midi.instruments.append(guitar)
     path.parent.mkdir(parents=True, exist_ok=True)
-    midi.write(str(path))
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
+        staged = Path(work) / path.name
+        midi.write(str(staged))
+        staged.replace(path)
     return path
 
 
@@ -192,6 +324,8 @@ def build_muscriptor_command(
     uvx_exe = shutil.which("uvx")
     if uvx_exe:
         cmd = [uvx_exe, f"--torch-backend={torch_backend}", "muscriptor", "transcribe"]
+        if version := _uvx_version():
+            cmd[2:2] = ["--from", f"muscriptor=={version}"]
     else:
         muscriptor_exe = shutil.which("muscriptor")
         if not muscriptor_exe:
@@ -276,7 +410,8 @@ def parse_muscriptor_midi_notes(
     """Parse non-drum notes from a MuScriptor MIDI file into normalized note dicts."""
     import pretty_midi
 
-    pm = pretty_midi.PrettyMIDI(str(midi_path))
+    payload = normalize_conductor_tempos(Path(midi_path).read_bytes())
+    pm = pretty_midi.PrettyMIDI(BytesIO(payload))
     program_counts: dict[str, int] = {}
     extracted: list[dict[str, Any]] = []
     for inst in pm.instruments:
@@ -338,14 +473,57 @@ def transcribe_guitar_with_muscriptor(
     """
     if instruments is None and guitar_only:
         instruments = MUSCRIPTOR_GUITAR_INSTRUMENTS
-    cached_hit = (
-        cache_midi is not None
-        and cache_midi.is_file()
-        and cache_midi.stat().st_size > 0
-        and not force
-    )
 
-    if cached_hit and cache_midi is not None:
+    source_path = (
+        Path(audio_or_path)
+        if cache_midi and phase_safe and isinstance(audio_or_path, (str, Path))
+        else None
+    )
+    if source_path:
+        from src.pipeline.stem_cache import source_record
+
+        source = source_record(source_path)
+
+    def request_key() -> str | None:
+        weights = _model_identity(model)
+        runner = _runner_identity()
+        if not weights or not runner:
+            return None
+        if source_path and file_sha256(source_path) != source["file_sha256"]:
+            raise ValueError("MuScriptor input changed during transcription or reuse")
+        return _fingerprint(
+            dict(
+                version=3,
+                runner=runner,
+                audio=(
+                    {k: v for k, v in source.items() if k != "file_sha256"}
+                    if source_path
+                    else _audio_identity(audio_or_path, sample_rate)
+                ),
+                model=str(model),
+                weights=weights,
+                phase_safe=phase_safe,
+                dtype=dtype,
+                device=device,
+                instruments=instruments,
+                beam_size=beam_size,
+            )
+        )
+
+    receipt = (
+        cache_midi.with_suffix(cache_midi.suffix + ".receipt.json")
+        if cache_midi
+        else None
+    )
+    key = request_key() if receipt else None
+    saved = _read_cache(receipt) if receipt and key and not force else {}
+    if (
+        cache_midi is not None
+        and key
+        and saved.get("request_sha256") == key
+        and cache_midi.is_file()
+        and file_sha256(cache_midi) == saved.get("midi_sha256")
+    ):
         notes, program_counts = parse_muscriptor_midi_notes(
             cache_midi,
             origin_sec=origin_sec,
@@ -355,6 +533,8 @@ def transcribe_guitar_with_muscriptor(
             min_duration_sec=min_duration_sec,
             allowed_programs=allowed_programs,
         )
+        if request_key() != key or file_sha256(cache_midi) != saved["midi_sha256"]:
+            raise ValueError("MuScriptor MIDI changed during cache read")
         return notes, {
             "enabled": True,
             "backend": f"muscriptor_{model}",
@@ -363,8 +543,10 @@ def transcribe_guitar_with_muscriptor(
             "device": str(device),
             "guitar_only": bool(guitar_only),
             "cached": True,
+            "raw_source_file_sha256": saved.get("raw_source_file_sha256"),
             "elapsed_sec": 0.0,
             "midi_path": str(cache_midi),
+            "midi_sha256": saved["midi_sha256"],
             "program_counts": program_counts,
             "note_count": len(notes),
         }
@@ -447,9 +629,29 @@ def transcribe_guitar_with_muscriptor(
             min_duration_sec=min_duration_sec,
             allowed_programs=allowed_programs,
         )
-        if cache_midi is not None:
+        midi_sha = file_sha256(out_midi)
+        if cache_midi is not None and receipt is not None:
+            if key and request_key() != key:
+                raise ValueError(
+                    "MuScriptor input, runner or weights changed during transcription"
+                )
             cache_midi.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(out_midi, cache_midi)
+            with tempfile.TemporaryDirectory(dir=cache_midi.parent) as folder:
+                staged = Path(folder) / cache_midi.name
+                shutil.copyfile(out_midi, staged)
+                if file_sha256(staged) != midi_sha:
+                    raise ValueError("MuScriptor MIDI changed during publication")
+                staged.replace(cache_midi)
+            _write_cache(
+                receipt,
+                dict(
+                    request_sha256=key,
+                    midi_sha256=midi_sha,
+                    raw_source_file_sha256=source["file_sha256"]
+                    if source_path
+                    else None,
+                ),
+            )
 
     return notes, {
         "enabled": True,
@@ -459,9 +661,11 @@ def transcribe_guitar_with_muscriptor(
         "device": str(device),
         "guitar_only": bool(guitar_only),
         "cached": False,
+        "raw_source_file_sha256": source["file_sha256"] if source_path else None,
         "elapsed_sec": round(elapsed, 2),
         "mono_report": mono_report,
         "midi_path": str(cache_midi) if cache_midi is not None else None,
+        "midi_sha256": midi_sha,
         "program_counts": program_counts,
         "note_count": len(notes),
     }
@@ -666,12 +870,19 @@ def transcribe_guitar_corroboration(
         )
         programs = muscriptor_role_programs(separator_mode) if is_lora else None
         if is_muscriptor_available(model):
+            from src.pipeline.stem_cache import (
+                compare_source,
+                source_binding,
+                source_record,
+            )
+
+            source = source_record(Path(wav_path))
             identity = {
-                "version": 3,
-                "audio": _file_identity(Path(wav_path)),
-                "model": _file_identity(Path(model))
-                if Path(model).is_file()
-                else model,
+                "version": 6,
+                "runner": _runner_identity(),
+                "audio": {k: v for k, v in source.items() if k != "file_sha256"},
+                "model": _model_identity(model),
+                "selection": model,
                 "programs": programs,
                 "separator_mode": separator_mode,
                 "origin_sec": origin_sec,
@@ -692,18 +903,44 @@ def transcribe_guitar_corroboration(
             midi_cache = (
                 cache_dir / f"{cache_name}.mid" if cache_dir is not None else None
             )
-            if json_cache is not None and json_cache.is_file():
-                payload = json.loads(json_cache.read_text(encoding="utf-8"))
-                notes = list(payload.get("notes", []))
-                meta = dict(payload.get("meta", {}))
-                meta["cached"] = True
-                meta.setdefault("enabled", True)
-                meta.setdefault("backend", f"muscriptor_{muscriptor_model}")
-                selected = Path(str(meta.get("midi_path", "")))
-                if not is_lora or (
-                    selected.is_file()
+            if json_cache is not None and (
+                not identity["model"] or not identity["runner"]
+            ):
+                json_cache = None
+            if json_cache and (hit := _read_notes(json_cache, identity)):
+                notes, meta = hit
+                compatible, reason = compare_source(
+                    source, meta.get("source"), meta.get("source_sha256")
+                )
+                selected = (
+                    json_cache.with_name(f"{cache_name}_selected.mid")
+                    if is_lora
+                    else midi_cache
+                )
+                if (
+                    compatible
+                    and selected is not None
+                    and str(selected) == meta.get("midi_path")
+                    and selected.is_file()
                     and file_sha256(selected) == meta.get("midi_sha256")
+                    and identity["runner"] == _runner_identity()
+                    and identity["model"] == _model_identity(model)
+                    and (
+                        not is_lora
+                        or (
+                            midi_cache is not None
+                            and midi_cache.is_file()
+                            and file_sha256(midi_cache) == meta.get("raw_midi_sha256")
+                        )
+                    )
                 ):
+                    if file_sha256(Path(wav_path)) != source["file_sha256"]:
+                        raise ValueError("MuScriptor input changed during cache read")
+                    meta.update(
+                        request_file_sha256=source["file_sha256"],
+                        request_path=str(Path(wav_path).resolve()),
+                        cache_reason=reason,
+                    )
                     return notes, meta
             try:
                 notes, meta = transcribe_guitar_with_muscriptor(
@@ -725,6 +962,11 @@ def transcribe_guitar_corroboration(
                     role_programs=list(programs) if programs is not None else None,
                     separator_mode=separator_mode,
                     cache_identity=identity,
+                    source=source,
+                    source_sha256=source_binding(source),
+                    request_file_sha256=source["file_sha256"],
+                    request_path=str(Path(wav_path).resolve()),
+                    cache_reason="miss" if json_cache else "reuse disabled",
                 )
                 if is_lora:
                     for note in notes:
@@ -736,10 +978,19 @@ def transcribe_guitar_corroboration(
                             cache_dir / f"{cache_name}_selected.mid",
                             origin_sec=origin_sec,
                         )
+                        meta["raw_midi_sha256"] = meta.get("midi_sha256")
                         meta["midi_path"] = str(selected_midi)
                         meta["midi_sha256"] = file_sha256(selected_midi)
                 if json_cache is not None:
-                    _write_corroboration_cache(json_cache, notes, meta)
+                    if (
+                        identity["runner"] != _runner_identity()
+                        or identity["model"] != _model_identity(model)
+                        or source["file_sha256"] != file_sha256(Path(wav_path))
+                    ):
+                        raise ValueError(
+                            "MuScriptor cache inputs changed during transcription"
+                        )
+                    _write_cache(json_cache, dict(notes=notes, meta=meta))
                 return notes, meta
             except Exception as exc:
                 if mode == "muscriptor":
@@ -752,29 +1003,60 @@ def transcribe_guitar_corroboration(
 
     checkpoint = discover_yourmt3_checkpoint() if mode in ("auto", "yourmt3") else None
     if checkpoint is not None and is_yourmt3_available(checkpoint):
+        from src.pipeline.stem_cache import (
+            compare_source,
+            source_binding,
+            source_record,
+        )
+
+        source = source_record(Path(wav_path))
+        runtime = yourmt3_runtime()
         identity = {
-            "version": 1,
-            "audio": _file_identity(Path(wav_path)),
+            "version": 2,
+            "audio": {k: v for k, v in source.items() if k != "file_sha256"},
             "model": _file_identity(checkpoint),
+            "checkpoint_name": str(checkpoint.absolute()),
+            "runtime": runtime,
+            "separator_mode": separator_mode,
+            "phase_safe": True,
+            "guitar_programs_only": False,
             "origin_sec": origin_sec,
         }
+
+        def verify_request() -> None:
+            if (
+                runtime != yourmt3_runtime()
+                or identity["model"] != _file_identity(checkpoint)
+                or source["file_sha256"] != file_sha256(wav_path)
+            ):
+                raise ValueError(
+                    "YourMT3+ inputs changed during transcription or reuse"
+                )
+
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[
             :20
         ]
         ymt_cache = (
-            cache_dir / f"yourmt3_{key}_notes.json" if cache_dir is not None else None
+            cache_dir / f"yourmt3_{key}_notes.json"
+            if cache_dir is not None and runtime
+            else None
         )
-        if ymt_cache is not None and ymt_cache.is_file():
-            payload = json.loads(ymt_cache.read_text(encoding="utf-8"))
-            notes = list(payload.get("notes", []))
-            meta = dict(payload.get("meta", {}))
-            meta["cached"] = True
-            meta.setdefault("enabled", True)
-            meta.setdefault("backend", "yourmt3_yptf_moe_nops")
-            meta.pop("muscriptor_fallback_reason", None)
-            if muscriptor_error:
-                meta["muscriptor_fallback_reason"] = muscriptor_error
-            return notes, meta
+        if ymt_cache and (hit := _read_notes(ymt_cache, identity)):
+            notes, meta = hit
+            compatible, reason = compare_source(
+                source, meta.get("source"), meta.get("source_sha256")
+            )
+            if compatible:
+                verify_request()
+                meta.update(
+                    enabled=True,
+                    cache_reason=reason,
+                    request_file_sha256=source["file_sha256"],
+                )
+                meta.pop("muscriptor_fallback_reason", None)
+                if muscriptor_error:
+                    meta["muscriptor_fallback_reason"] = muscriptor_error
+                return notes, meta
         try:
             ymt_notes, ymt_meta = transcribe_guitar_with_yourmt3(
                 wav_path,
@@ -784,12 +1066,21 @@ def transcribe_guitar_corroboration(
             )
         finally:
             unload_yourmt3_model()
-        ymt_meta["enabled"] = True
-        ymt_meta["cache_identity"] = identity
+        verify_request()
+        ymt_meta = dict(
+            ymt_meta,
+            enabled=True,
+            cached=False,
+            cache_identity=identity,
+            source=source,
+            source_sha256=source_binding(source),
+            request_file_sha256=source["file_sha256"],
+            cache_reason="miss" if ymt_cache else "reuse disabled",
+        )
+        if ymt_cache is not None:
+            _write_cache(ymt_cache, dict(notes=ymt_notes, meta=ymt_meta))
         if muscriptor_error:
             ymt_meta["muscriptor_fallback_reason"] = muscriptor_error
-        if ymt_cache is not None:
-            _write_corroboration_cache(ymt_cache, ymt_notes, ymt_meta)
         return ymt_notes, ymt_meta
 
     return [], {
@@ -988,7 +1279,7 @@ def project_muscriptor_latents(
     return projected, matrix
 
 
-def _tap_cache_key(
+def tap_cache_key(
     audio_sha256: str,
     model_sha256: str,
     layer_index: int,
@@ -1010,7 +1301,100 @@ def _tap_cache_key(
     }
 
 
-def _load_tap_audio_mono(audio_path: Path, sample_rate: int) -> np.ndarray:
+_tap_cache_key = tap_cache_key
+
+
+def _tap_state(model: nn.Module) -> str | None:
+    state = model.state_dict()
+    if not state:
+        return None
+    digest = hashlib.sha256(type(model).__qualname__.encode())
+    for name, tensor in sorted(state.items()):
+        digest.update(
+            json.dumps([name, list(tensor.shape), str(tensor.dtype)]).encode()
+        )
+        digest.update(
+            tensor.detach()
+            .cpu()
+            .contiguous()
+            .reshape(-1)
+            .view(torch.uint8)
+            .numpy()
+            .tobytes()
+        )
+    return digest.hexdigest()
+
+
+def _tap_receipt(
+    key: dict[str, Any],
+    state: str,
+    mono: np.ndarray,
+    features: np.ndarray,
+    projection: np.ndarray | None,
+) -> str:
+    frames = max(1, round(len(mono) / key["sample_rate"] * key["frame_rate"]))
+    if (
+        not re.fullmatch("[0-9a-f]{64}", state)
+        or features.dtype != np.float16
+        or features.ndim != 2
+        or features.shape[0] != frames
+        or not features.shape[1]
+        or not np.isfinite(features).all()
+        or not mono.size
+        or not np.isfinite(mono).all()
+    ):
+        raise ValueError("Invalid Layer-19 features or inputs")
+    arrays = [mono, features]
+    if key["project_dim"] is not None:
+        if (
+            projection is None
+            or projection.dtype != np.float32
+            or projection.ndim != 2
+            or not projection.shape[0]
+            or projection.shape[1] != key["project_dim"]
+            or features.shape[1] != key["project_dim"]
+            or not np.isfinite(projection).all()
+        ):
+            raise ValueError("Invalid Layer-19 projection")
+        arrays.append(projection)
+    elif projection is not None:
+        raise ValueError("Unexpected Layer-19 projection")
+    return _fingerprint(
+        [
+            key,
+            state,
+            [
+                [
+                    a.shape,
+                    a.dtype.str,
+                    hashlib.sha256(np.ascontiguousarray(a).data).hexdigest(),
+                ]
+                for a in arrays
+            ],
+        ]
+    )
+
+
+def verified_tap_features(
+    artifact: Any, key: dict[str, Any], state: str, mono: np.ndarray
+) -> np.ndarray:
+    """Verify the complete tap against the expected request and decoded audio."""
+    names = {"key", "state_sha256", "features", "receipt"}
+    if key["project_dim"] is not None:
+        names.add("projection")
+    if sorted(artifact.files) != sorted(names) or (
+        _fingerprint(json.loads(str(artifact["key"]))) != _fingerprint(key)
+        or str(artifact["state_sha256"]) != state
+    ):
+        raise ValueError("Mismatched Layer-19 receipt")
+    features = np.asarray(artifact["features"])
+    expected = _tap_receipt(key, state, mono, features, artifact.get("projection"))
+    if str(artifact["receipt"]) != expected:
+        raise ValueError("Mismatched Layer-19 payload")
+    return features
+
+
+def load_tap_audio_mono(audio_path: Path, sample_rate: int) -> np.ndarray:
     """Load, mono-mix, and resample a tap input to the MuScriptor rate."""
     import librosa
 
@@ -1061,8 +1445,8 @@ def extract_muscriptor_layer19_features(
             hook; required together with ``forward``.
         forward: Callable running one existing encoder forward on a
             ``(n_samples,)`` float32 chunk.
-        model_sha256: Cache identity for the weights; when omitted with an
-            injected model, a stable hash of the model class name is used.
+        model_sha256: Optional checkpoint digest. The receipt also verifies
+            the loaded model state independently of this label.
         chunk_duration_sec: Encoder window length in seconds (default 5.0).
         frame_rate: Feature timeline rate in Hz (default 100).
         sample_rate: MuScriptor input rate (default 16000).
@@ -1095,11 +1479,22 @@ def extract_muscriptor_layer19_features(
         )
 
     audio_sha = file_sha256(source)
+    state = _tap_state(model)
+    if cache_path is not None and not state:
+        raise ValueError("Layer-19 caching requires verifiable model state")
     if model_sha256 is None:
-        model_sha256 = hashlib.sha256(
-            f"injected:{type(model).__name__}".encode("utf-8")
-        ).hexdigest()[:32]
-    key = _tap_cache_key(
+        model_sha256 = (
+            state or hashlib.sha256(type(model).__qualname__.encode()).hexdigest()
+        )
+    mono = load_tap_audio_mono(source, int(sample_rate))
+    if mono.size == 0:
+        raise ValueError(f"Tap audio has no samples: {source}")
+
+    def verify_inputs() -> None:
+        if file_sha256(source) != audio_sha or _tap_state(model) != state:
+            raise ValueError("Layer-19 inputs changed during extraction or reuse")
+
+    key = tap_cache_key(
         audio_sha,
         str(model_sha256),
         int(layer_index),
@@ -1109,19 +1504,16 @@ def extract_muscriptor_layer19_features(
         project_dim,
     )
 
-    cache_file = Path(cache_path) if cache_path is not None else None
-    if cache_file is not None and cache_file.is_file() and not force:
+    cache_file = Path(cache_path) if cache_path is not None and state else None
+    if cache_file is not None and cache_file.is_file() and not force and state:
         try:
             with np.load(cache_file, allow_pickle=False) as cached:
-                stored_key = json.loads(str(cached["key"]))
-                if stored_key == key:
-                    return cached["features"]
-        except Exception:
+                hit = verified_tap_features(cached, key, state, mono)
+        except (BadZipFile, OSError, EOFError, ValueError, KeyError, TypeError):
             pass
-
-    mono = _load_tap_audio_mono(source, int(sample_rate))
-    if mono.size == 0:
-        raise ValueError(f"Tap audio has no samples: {source}")
+        else:
+            verify_inputs()
+            return hit
     duration_sec = mono.size / float(sample_rate)
     chunk_samples = int(round(float(chunk_duration_sec) * int(sample_rate)))
     advance_frames = max(1, int(round(float(chunk_duration_sec) * int(frame_rate))))
@@ -1138,7 +1530,7 @@ def extract_muscriptor_layer19_features(
         windows.append(
             capture_encoder_block_features(
                 model,
-                partial(forward, chunk),
+                partial(forward, chunk.copy()),
                 int(layer_index),
             )
         )
@@ -1172,10 +1564,18 @@ def extract_muscriptor_layer19_features(
     else:
         payload["features"] = features
 
-    if cache_file is not None:
+    if cache_file is not None and state:
+        payload["state_sha256"] = state
+        payload["receipt"] = _tap_receipt(
+            key, state, mono, result, payload.get("projection")
+        )
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache_file.parent) as work:
             staged = Path(work) / cache_file.name
-            np.savez_compressed(staged, **payload)
+            with staged.open("wb") as stream:
+                np.savez_compressed(stream, **payload)
+            with np.load(staged, allow_pickle=False) as saved:
+                verified_tap_features(saved, key, state, mono)
+            verify_inputs()
             staged.replace(cache_file)
     return result

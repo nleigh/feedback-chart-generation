@@ -15,6 +15,8 @@ from src.pipeline.qa_status import (
     VOCAL_OCTAVE_LISTENING_FILENAME,
 )
 from src.pipeline.stages.state import SongState
+from src.utils.atomic_io import write_json_atomic
+from src.utils.hashing import file_sha256
 
 
 def _prepare_rhythm_listening(
@@ -69,8 +71,6 @@ def publish_listening_packets(state: SongState) -> None:
     """Bind listening receipts to the published chart."""
     export_duration = state.export_duration
     feedpak_path = state.feedpak_path
-    frontier_packet = state.frontier_packet
-    frontier_packet_path = state.frontier_packet_path
     keyboard_review = state.keyboard_review
     mix_wav = state.mix_wav
     resolved_qa_mode = state.request.resolved_qa_mode
@@ -81,6 +81,11 @@ def publish_listening_packets(state: SongState) -> None:
 
     rhythm_listening: dict[str, object] = {"status": "not_requested"}
     if resolved_qa_mode != "none" and feedpak_path is not None:
+        from src.pipeline.timing_sync import publish_timing_sync
+
+        state.timing_sync = publish_timing_sync(
+            feedpak_path, output=work_dir / "timing_sync.json"
+        )
         rhythm_listening = _prepare_rhythm_listening(
             work_dir, mix_wav, sep_stems_map, feedpak_path, export_duration
         )
@@ -132,12 +137,26 @@ def publish_listening_packets(state: SongState) -> None:
     except (OSError, ValueError, BadZipFile, KeyError, sf.LibsndfileError) as exc:
         print(f"[Vocal octave review] Packet unavailable: {exc}")
         vocal_octave_review["listening"] = {"status": "unavailable"}
-    if frontier_packet_path is not None and frontier_packet is not None:
-        frontier_packet["rhythm_listening"] = rhythm_listening
-        frontier_packet["keyboard_chord_preview"] = keyboard_review
-        frontier_packet["vocal_octave_review"] = vocal_octave_review
-        frontier_packet_path.write_text(
-            json.dumps(frontier_packet, indent=2), encoding="utf-8"
-        )
-
     state.rhythm_listening = rhythm_listening
+    write_frontier_packet(state)
+
+
+def write_frontier_packet(state: SongState) -> None:
+    """Seal review evidence against the current package bytes."""
+    packet = state.frontier_packet
+    path = state.frontier_packet_path
+    if path is None or packet is None:
+        return
+    if state.feedpak_path is not None:
+        packet["feedpak_sha256"] = file_sha256(state.feedpak_path)
+        digest = state.timing_sync.get("feedpak_sha256")
+        if digest and digest != packet["feedpak_sha256"]:
+            state.timing_sync = {
+                "status": "unavailable",
+                "reason": "changed_before_sealing",
+            }
+    packet["rhythm_listening"] = state.rhythm_listening
+    packet["timing_sync"] = state.timing_sync
+    packet["keyboard_chord_preview"] = state.keyboard_review
+    packet["vocal_octave_review"] = state.vocal_octave_review
+    write_json_atomic(path, packet)

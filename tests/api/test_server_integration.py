@@ -18,6 +18,8 @@ from fastapi import WebSocketDisconnect
 import pytest
 
 from src.api import server
+from src.utils.hashing import file_sha256
+from src.utils.demo import write_demo
 from src.models.job import JobState, JobStatus
 from src.pipeline.job_runner import JobRunner
 from src.pipeline.job_store import JobStore
@@ -434,6 +436,42 @@ class TestSubmissionAndAdmission:
             assert "capacity" in r_cap.json()["detail"].lower()
 
 
+def test_indexed_history_status_and_updates(test_environment: dict[str, Any]) -> None:
+    """Seek by owner and status across inserts, transitions and timestamp ties."""
+    headers = {"Authorization": "Bearer token-alice"}
+    store = server.job_store
+    first = store.save(
+        JobState(
+            job_id="a" * 32, owner_id="alice", source_name="a", source_kind="audio"
+        )
+    )
+    with _client() as client, patch.object(
+        store, "_scan", side_effect=AssertionError("unexpected scan")
+    ):
+        second = store.save(first.model_copy(update={"job_id": "b" * 32}))
+        store.save(first.model_copy(update={"job_id": "c" * 32, "owner_id": "bob"}))
+        url = "/api/jobs?status=PENDING"
+
+        def ids(query: str) -> list[str]:
+            response = client.get(query, headers=headers)
+            assert response.status_code == 200
+            return [row["job_id"] for row in response.json()]
+
+        assert ids(url + "&limit=1") == [second.job_id]
+        assert ids(url + "&before=" + second.job_id) == [first.job_id]
+        second.status = JobStatus.COMPLETED
+        store.save(second)
+        assert ids(url) == [first.job_id]
+        assert ids("/api/jobs?status=COMPLETED") == [second.job_id]
+        assert ids("/api/jobs?offset=1") == [first.job_id]
+        first.owner_id = "bob"
+        store.save(first)
+        assert ids("/api/jobs") == [second.job_id]
+        assert (
+            client.get("/api/jobs?status=unknown", headers=headers).status_code == 422
+        )
+
+
 class TestConcurrentJobIsolation:
     """Tests for multi-tenant isolation, cross-owner rejection, and concurrent job execution."""
 
@@ -810,6 +848,102 @@ class TestRestartRecoveryAndPersistence:
         )
         with _client():
             assert not stale_file.exists()
+
+    @pytest.mark.parametrize("changed", [None, "package", "gp5", "musicxml", "report"])
+    def test_recover_only_matching_score_set(
+        self, test_environment: dict[str, Any], changed: str | None
+    ) -> None:
+        """Reattach a finished export without running specialist inference twice."""
+        job_id = "d" * 32
+        output = server.OUTPUT_ROOT / job_id
+        _, package = write_demo(output)
+        scores = {
+            "gp5": package.with_suffix(".gp5"),
+            "musicxml": output / "specialist" / "lead_tab.musicxml",
+        }
+        reports = {}
+        for kind, path in scores.items():
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(kind.encode())
+            reports[kind] = {f"{kind}_sha256": file_sha256(path), "losses": ["slide"]}
+        job = server.job_store.save(
+            JobState(
+                job_id=job_id,
+                owner_id="alice",
+                workflow="specialist",
+                source_name="demo.wav",
+                source_kind="audio",
+            )
+        )
+        with server.job_store.attempt(job_id, expected=job) as worker:
+            assert worker
+            server.checkpoint_exports(
+                output,
+                worker,
+                {
+                    "feedpak": str(package),
+                    "exports": {"gp5": str(scores["gp5"])},
+                    "musicxml": str(scores["musicxml"]),
+                    "export_diagnostics": {
+                        k: {"interchange": v} for k, v in reports.items()
+                    },
+                },
+            )
+            worker.stage = "exports_verified"
+            server.job_store.save(worker)
+        if changed is not None:
+            paths = dict(
+                scores, package=package, report=output / "musicxml-interchange.json"
+            )
+            paths[changed].write_bytes(b"unexpected replacement")
+        headers = {"Authorization": "Bearer token-alice"}
+        with patch.object(
+            server, "process_specialist_source"
+        ) as inference, _client() as client:
+            url = f"/api/jobs/{job_id}"
+            state = client.get(url, headers=headers).json()
+            assert "attempt_id" not in state and "artifact_path" not in state
+            assert not inference.called
+            if changed:
+                assert state["status"] == "FAILED" and state["cleanup_required"]
+                assert client.get(f"{url}/artifact", headers=headers).status_code == 409
+                return
+            assert state["status"] == "COMPLETED" and not state["cleanup_required"]
+            result = client.get(f"{url}/report", headers=headers).json()
+            for kind, report in reports.items():
+                assert result[f"{kind}_interchange"] == report
+            scores["musicxml"].write_bytes(b"changed later")
+            (output / "gp5-interchange.json").write_bytes(b"{}")
+            result = client.get(f"{url}/report", headers=headers).json()
+            assert result["gp5_interchange"] is None
+            assert result["musicxml_interchange"] is None
+            assert result["additional_formats"] == ["gp5"]
+            assert (
+                client.get(
+                    f"{url}/artifact?file_format=musicxml", headers=headers
+                ).status_code
+                == 404
+            )
+            package.write_bytes(b"changed later")
+            assert client.get(f"{url}/artifact", headers=headers).status_code == 409
+
+    def test_restart_skips_another_active_worker(
+        self, test_environment: dict[str, Any]
+    ) -> None:
+        """A second server cannot declare another process's live worker interrupted."""
+        store = JobStore(server.JOB_ROOT)
+        job = store.save(
+            JobState(
+                job_id="9" * 32,
+                owner_id="bob",
+                source_kind="audio",
+                source_name="song.wav",
+                workflow="specialist",
+            )
+        )
+        with store.attempt(job.job_id) as worker, _client():
+            assert worker and worker.status == JobStatus.PROCESSING
+            assert store.get(job.job_id) == worker
 
 
 class TestArtifactRetrieval:

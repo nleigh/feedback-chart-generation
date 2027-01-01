@@ -15,10 +15,12 @@
 
 ## Keep review evidence attached to the chart
 
+For an approved excerpt, compare the source digest, selected arrangement and expanded events with the version the player heard. Check any notes already ringing at the start and the first new grip after the selection. Reopen the final package and compare the full approved interval, including the last release. Recheck [packaged timing](../../../docs/frontier-review.md#check-the-packaged-recording) and [handoffs between parts](../../frontier-chart-review/references/passage-checks.md#loops-alternating-leads-and-joins).
+
 - Compare the same recording excerpt with both guides at the same gain. Include any notes already ringing at the comparison boundary. Use the exact FeedPak and packet ID when compiling downloaded answers. An unanswered window and an explicit abstention mean different things.
 - Give visual reviewers canonical event IDs, string and fret, effective tuning, and explicit sounding notes. Derive MIDI and pitch names in code and require exact coordinate readback. Use FeedBack frames for display and spatial context. A completed request, a plausible description or a screenshot alone does not verify a musical finding.
 - Route wide grips to a geometry audit and pitch or register disputes to acoustic checks and listening. In a paired development test, Gemma read every coordinate correctly and detected the same wide grip with and without audio. With audio it also issued incorrect keep verdicts on the known octave error and possible early handoff. Keep these cases pending until the relevant evidence has been reviewed.
 - Recheck source audio, tuning, capo, notes and techniques before packaging. FeedPak frets are capo-relative, keeping fret zero as an open string. Bend samples in FeedBack `bnv` use seconds since onset. After a sustain is shortened, keep the curve inside the playable note interval.
-- Record each observed step: package validation, installed player load or game listing, playback, listening and hands-on play. Native archive re-import and matching installed hashes verify package contents. Game listing and arrangement load require an actual game check. A generated chart, local model invocation or prepared frontier packet leaves any unperformed review pending.
+- Record package validation, player load, playback, listening and hands-on play separately. Verify which arrangement was selected, seek to a section and listen through the first handoff. A generated chart, local model invocation or prepared Frontier packet leaves any unperformed review pending.
 
 For repository-specific model and deployment details, use `AGENTS.md` and `docs/models-and-qa.md` in the charting project.

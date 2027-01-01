@@ -77,6 +77,13 @@ note from each part. The generator writes all six lead notes needed for the demo
   accompaniment attacks outside the target part in `rhythm_only_notes`.
   Lead notes drive the alignment check. Rhythm-only notes let the lead
   detector mask those pitches during training.
+- For partial technique annotations, set `verified_techniques` on the JSON
+  document or each lead note. For example, a list containing only `"bend"`
+  means that `techniques: []` confirms the absence of a bend. Other technique
+  classes remain unknown. A note may narrow the document's coverage. An empty
+  coverage list excludes the note from technique fitting. Set
+  `technique_supervision` to `false` to exclude an entire recording from both
+  technique heads while retaining its pitch and fingering annotations.
 
 The aligned run writes one training record to `corpus_manifest.json` and an
 empty array to `rejected_manifest.json`. To see an alignment rejection, generate
@@ -111,6 +118,21 @@ To resume a Stage 1, AudioFret or MuScriptor LoRA run, repeat its command with
 state and best checkpoint together. A missing or empty checkpoint stops the run
 before the CLI rewrites the receipt. For a fresh run, choose a new output directory
 and omit `--resume`.
+
+The three trainers record random generator states at epoch boundaries, including
+the generator used for augmentation. They verify the ordered recording splits,
+input digests, training settings and selected weights on resume. Keep any
+hidden `.pending` checkpoint beside its predecessor. If a process stops after
+committing the epoch but before replacing the best weights, the next resume
+finishes that exact replacement after verifying both files. Older checkpoints
+without these recovery records can still supply starting weights for compatible
+models. Use a fresh output directory for such a run.
+
+Stage 1 streams validation predictions through the decoder. It retains the
+last frame of each recording and masks padded training frames. AudioFret
+checks that pitch, string and fret agree with tuning and capo before building
+mel features. When using optional Layer-19 features, regenerate caches that
+lack an encoder state receipt.
 
 ```powershell
 uv run --no-sync feedback-chart-generation train stage1 --corpus scratch/open-corpus --config configs/training/stage1_kong.yaml --vram-tier 16gb --dry-run
@@ -149,6 +171,13 @@ Train the baseline `GuitarTabCRNN` model from HDF5 CQT + tablature label dataset
 ```bash
 python scripts/train_crnn.py --config configs/crnn_training.yaml
 ```
+
+Pass `--h5-path` and `--evaluation-manifest` for your frozen dataset. Compare
+`observed_epochs` in the run manifest and the selected checkpoint's
+`.sources.json`. These records count windows consumed by completed training
+and validation steps. Short verification runs list omitted arrangements,
+and full epochs must cover the frozen sampler. The optional `--focal-gamma`
+setting defaults to zero, preserving the original binary cross-entropy loss.
 
 Direct `.feedpak`-to-HDF5 training export remains intentionally disabled because generated FeedPak charts are model predictions rather than verified ground-truth annotations (see [feedpak_dataset_export.md](feedpak_dataset_export.md)).
 

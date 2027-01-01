@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
 import random
-import tempfile
 from pathlib import Path
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.utils.atomic_io import publish_atomic, write_json_atomic as write_json_atomic
 from src.utils.gpu_lock import CrossProcessGPULock
 
 Target = Literal[
@@ -140,35 +138,11 @@ def seed_training(seed: int, *, tf32: bool = False, cudnn_tf32: bool = False) ->
             torch.backends.cudnn.allow_tf32 = True
 
 
-def write_json_atomic(path: Path, payload: Any) -> None:
-    """Publish JSON through a unique temporary sibling."""
-    _publish(
-        path,
-        lambda target: target.write_text(
-            json.dumps(payload, indent=2), encoding="utf-8"
-        ),
-    )
-
-
 def save_checkpoint_atomic(payload: Any, path: Path) -> None:
     """Publish a checkpoint through a unique temporary sibling."""
     import torch
 
-    _publish(path, lambda target: torch.save(payload, str(target)))
-
-
-def _publish(path: Path, writer: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, filename = tempfile.mkstemp(
-        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
-    )
-    os.close(fd)
-    temporary = Path(filename)
-    try:
-        writer(temporary)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    publish_atomic(path, lambda target: torch.save(payload, str(target)))
 
 
 class ManagedTrainingSession:

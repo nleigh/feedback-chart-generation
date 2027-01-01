@@ -37,6 +37,7 @@ from src.training.duration_weighting import (
     DURATION_WEIGHT_VERSION,
     validate_duration_weights,
     duration_weighted_bce,
+    weighted_bce,
 )
 from src.training.attack_ranking_loss import (
     ATTACK_RANKING_VERSION,
@@ -111,6 +112,8 @@ class CRNNLightningModule(pl.LightningModule):
         Sounding-pitch union loss weight; zero disables, standard E model domain.
     pitch_ranking_open_midi : list[int], optional
         Explicit corpus tuning required when pitch ranking is enabled.
+    focal_gamma : float, optional
+        Focusing exponent for fret and auxiliary BCE. Zero keeps the baseline loss.
     """
 
     def __init__(
@@ -136,8 +139,17 @@ class CRNNLightningModule(pl.LightningModule):
         attack_ranking_weight: float = 0.0,
         attack_ranking_margin: float = 0.0,
         duration_weights: list[float] | None = None,
+        focal_gamma: float = 0.0,
     ) -> None:
         super().__init__()
+        if (
+            isinstance(focal_gamma, bool)
+            or not isinstance(focal_gamma, (int, float))
+            or not math.isfinite(focal_gamma)
+            or focal_gamma < 0
+        ):
+            raise ValueError("Focal gamma must be finite and nonnegative")
+        self.focal_gamma = focal_gamma
         if (
             isinstance(fret_ranking_weight, bool)
             or not isinstance(fret_ranking_weight, (int, float))
@@ -264,13 +276,14 @@ class CRNNLightningModule(pl.LightningModule):
     ) -> torch.Tensor:
         """Retain full BCE while optionally ranking unambiguous active frets."""
         loss = (
-            self.bce_loss(logits, labels.float())
+            self._primary_bce(logits, labels.float())
             if duration_targets is None
             else duration_weighted_bce(
                 logits,
                 labels,
                 duration_targets,
                 positive_weight=self.hparams.positive_weight,
+                focal_gamma=self.focal_gamma,
             )
         )
         if self.fret_ranking_weight:
@@ -347,19 +360,32 @@ class CRNNLightningModule(pl.LightningModule):
             output += (duration_targets,)
         return output
 
+    def _primary_bce(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if not self.focal_gamma:
+            return self.bce_loss(logits, targets)
+        return weighted_bce(
+            logits, targets, self.positive_weight, focal_gamma=self.focal_gamma
+        )
+
     def _auxiliary_loss(
         self, logits: torch.Tensor, targets: torch.Tensor
     ) -> torch.Tensor:
         if self.auxiliary_role == "string_occupancy":
-            return self.bce_loss(logits, targets)
-        return torch.nn.functional.binary_cross_entropy_with_logits(
+            return self._primary_bce(logits, targets)
+        return weighted_bce(
             logits,
             targets,
-            pos_weight=logits.new_tensor(self.auxiliary_positive_weight),
+            logits.new_tensor(self.auxiliary_positive_weight),
+            focal_gamma=self.focal_gamma,
         )
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         """Reject resuming a checkpoint with a different auxiliary meaning."""
+        if (
+            checkpoint.get("hyper_parameters", {}).get("focal_gamma", 0.0)
+            != self.focal_gamma
+        ):
+            raise ValueError("Checkpoint focal gamma does not match the trainer")
         if checkpoint_duration_weights(checkpoint) != self.duration_weights:
             raise ValueError("Checkpoint duration weights do not match the trainer")
         if checkpoint_attack_enabled(checkpoint) != self.attack_head_enabled:

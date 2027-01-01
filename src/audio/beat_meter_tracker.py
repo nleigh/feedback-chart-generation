@@ -14,6 +14,10 @@ import numpy as np
 from scipy.signal import butter, sosfilt
 
 from src.config import resolve_models_dir
+from src.formatting.meter import (
+    MAX_GRID_PULSES,
+    infer_time_signature_events as infer_time_signature_events,
+)
 from src.ml.guitar_acoustics import phase_safe_stereo_to_mono
 
 DEFAULT_BEAT_THIS_DIR = resolve_models_dir() / "beat-this"
@@ -559,59 +563,6 @@ def apply_harmonic_phase_lock(
     return rotated, True, best_phase
 
 
-def infer_time_signature_events(
-    beats: Sequence[dict[str, Any]],
-    *,
-    base_meter: int = 4,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Derive odd-bar metadata and ``TS:N/4`` meter events from a FeedBack beat grid."""
-    db_indices = [
-        idx
-        for idx, b in enumerate(beats)
-        if isinstance(b, dict) and int(b.get("measure", -1)) > 0
-    ]
-    if not db_indices:
-        return [], []
-
-    odd_bars: list[dict[str, Any]] = []
-    ts_events: list[dict[str, Any]] = []
-    current_num: int | None = None
-
-    for k, db_idx in enumerate(db_indices):
-        measure_num = int(beats[db_idx]["measure"])
-        t_val = round(float(beats[db_idx]["time"]), 4)
-        if k + 1 < len(db_indices):
-            span = db_indices[k + 1] - db_idx
-            bar_len = base_meter if span <= 1 else span
-        else:
-            remaining = len(beats) - db_idx
-            bar_len = base_meter if remaining < base_meter else remaining
-        bar_len = max(2, min(MAX_BEATS_PER_BAR, int(bar_len)))
-
-        if bar_len != base_meter:
-            odd_bars.append(
-                {
-                    "measure": measure_num,
-                    "time": t_val,
-                    "beats": bar_len,
-                    "signature": f"{bar_len}/4",
-                }
-            )
-        if current_num is None or bar_len != current_num:
-            ts_events.append(
-                {
-                    "time": t_val,
-                    "measure": measure_num,
-                    "numerator": bar_len,
-                    "denominator": 4,
-                    "code": f"TS:{bar_len}/4",
-                }
-            )
-            current_num = bar_len
-
-    return odd_bars, ts_events
-
-
 def build_feedback_beats_from_states(
     beat_times: Sequence[float],
     states: Sequence[int],
@@ -628,12 +579,40 @@ def build_feedback_beats_from_states(
     return grid
 
 
+def _confirmed_bar_states(
+    grid: list[float],
+    downbeats: Sequence[float],
+    origin: float,
+    limit: int = MAX_BEATS_PER_BAR,
+) -> tuple[list[int], int]:
+    """Use a complete confirmed list of bar starts, including a possible pickup."""
+    indices = {round(t + origin, 4): i for i, t in enumerate(grid)}
+    starts = [indices.get(round(t, 4), -1) for t in downbeats]
+    spans = [b - a for a, b in zip(starts, starts[1:])]
+    if (
+        len(starts) < 2
+        or starts[0] < 0
+        or starts[0] >= limit
+        or any(not 2 <= span <= limit for span in spans)
+        or len(grid) - starts[-1] > limit
+    ):
+        raise ValueError("Locked downbeats require consecutive bars on the pulse grid")
+    base = max(range(2, limit + 1), key=spans.count)
+    pickup_end = max(base, starts[0] + 1)
+    states = list(range(pickup_end - starts[0], pickup_end))
+    for span in [*spans, len(grid) - starts[-1]]:
+        states.extend(range(span))
+    return states, base
+
+
 def track_beats_and_meter(
     audio: np.ndarray,
     sr: int,
     *,
     raw_beat_times: Sequence[float] | None = None,
     lock_pulse: bool = False,
+    locked_downbeats: Sequence[float] | None = None,
+    locked_beat_unit: int = 4,
     fallback_beat_times: Sequence[float] | None = None,
     notes: Sequence[Any] | None = None,
     duration: float = 0.0,
@@ -646,8 +625,16 @@ def track_beats_and_meter(
     """Track beats, repair pulse-octave/dropouts, decode 4/4 vs. 3/4 odd-meter bars, and lock phase.
 
     Emits FeedBack-compatible ``[{"time": float, "measure": int}]`` dicts directly without
-    modifying any guitar/bass note timestamps.
+    modifying any guitar/bass note timestamps. When lock_pulse is enabled,
+    locked_downbeats supplies confirmed bar starts in song seconds.
+    Use locked_beat_unit=8 to count eighth notes.
     """
+    if lock_pulse and raw_beat_times is None:
+        raise ValueError("Locked pulse requires explicit increasing beat timestamps")
+    if locked_downbeats is not None and not lock_pulse:
+        raise ValueError("Locked downbeats require a locked pulse")
+    if locked_beat_unit != 4 and (locked_beat_unit != 8 or locked_downbeats is None):
+        raise ValueError("Locked beat unit must be 4 or 8 with confirmed bars")
     mono = phase_safe_stereo_to_mono(audio)
     audio_dur = float(len(mono)) / float(sr) if sr > 0 and mono.size > 0 else 0.0
     total_dur = max(float(duration), audio_dur)
@@ -759,7 +746,15 @@ def track_beats_and_meter(
         lock_final_bars=lock_final_bars,
     )
 
-    if ll_3 - ll_4 >= TRIPLE_METER_LL_MARGIN:
+    if locked_downbeats is not None:
+        states, base_meter = _confirmed_bar_states(
+            repaired_local,
+            locked_downbeats,
+            origin,
+            MAX_GRID_PULSES if locked_beat_unit == 8 else MAX_BEATS_PER_BAR,
+        )
+        estimated_bpm = round(estimated_bpm * 4 / locked_beat_unit, 2)
+    elif ll_3 - ll_4 >= TRIPLE_METER_LL_MARGIN:
         base_meter = 3
         states = states_3
     else:
@@ -770,7 +765,7 @@ def track_beats_and_meter(
 
     # Notes passed in may be in song-time (with origin); convert to local time for phase lock.
     local_notes: list[tuple[float, int]] | None = None
-    if notes:
+    if notes and locked_downbeats is None:
         parsed = [
             item
             for item in (_extract_note_time_midi(n) for n in notes)
@@ -789,12 +784,19 @@ def track_beats_and_meter(
 
     global_times = [round(t + float(origin), 4) for t in repaired_local]
     beats = build_feedback_beats_from_states(global_times, states)
-    odd_bars, ts_events = infer_time_signature_events(beats, base_meter=base_meter)
+    odd_bars, ts_events = infer_time_signature_events(
+        beats,
+        base_meter=base_meter,
+        beat_unit=locked_beat_unit,
+        carry_tail=locked_downbeats is not None,
+    )
 
     meter_map: dict[str, Any] = {
         "base_meter": base_meter,
         "estimated_bpm": estimated_bpm,
         "pulse_locked": lock_pulse,
+        "bars_locked": locked_downbeats is not None,
+        "downbeat_scores": [round(float(v), 6) for v in downbeat_probs],
         "raw_beats": [
             round(t + float(origin), 4) for t in raw_local if math.isfinite(t)
         ],

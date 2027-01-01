@@ -2,7 +2,14 @@
 
 This document tracks the shipped capabilities and remaining hardware-, model-hosting-, or human-gated engineering milestones for the **FeedBack Chart Generation Pipeline**.
 
-## Delivery plan · 14 December 2026
+## Current delivery plan
+
+Studio now supports named snapshots, pulse corrections and selective repeat
+edits. GP5 and MusicXML reports expose conversion changes. The next checks
+are to audition flagged events across independent readers, compare pulse
+choices on unseen recordings and exercise recovery with real long-running
+jobs. Evaluate [optional stem separation](docs/stem-fission.md) against
+the same source material before considering any change to automatic mode.
 
 **Production release remains on hold.** Start with the [13 open stabilisation tasks](docs/tasks/11-stabilisation.md).
 The [task index](docs/tasks/README.md) records the detailed acceptance checks and distinguishes experiments from approved defaults.

@@ -22,6 +22,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -56,6 +57,34 @@ class OpenTechniqueRecording:
 def _normalize_label(text: str) -> str:
     """Canonicalize a directory or metadata label into snake_case."""
     return re.sub(r"[^a-z0-9]+", "_", text.casefold()).strip("_")
+
+
+def matches_dataset(value: str, label: str, record: str) -> bool:
+    """Match common dataset names, record links and Zenodo DOI spellings."""
+    text = unicodedata.normalize("NFKC", value).casefold().strip()
+    text = re.split(r"[?#]", text, maxsplit=1)[0]
+    canonical = "".join(c for c in text if c.isalnum())
+    return canonical == _normalize_label(label).replace("_", "") or bool(
+        re.fullmatch(
+            rf"(?:(?:https?)?(?:www)?zenodoorgrecords?|"
+            rf"(?:(?:https?)?(?:dx)?doiorg|doi)?105281zenodo|zenodo)?{record}",
+            canonical,
+        )
+    )
+
+
+def requires_technique_mask(row: dict[str, Any]) -> bool:
+    """Require explicit label coverage for partial corpora, including AG-PT-set."""
+    if row.get("label_coverage") == "tablature_and_masked_techniques":
+        return True
+    if "verified_techniques" in row or any(
+        "verified_techniques" in n for n in row.get("lead_notes") or []
+    ):
+        return True
+    return any(
+        matches_dataset(str(row.get(key, "")), "AG-PT-set", "10159492")
+        for key in ("dataset", "dataset_id", "source_dataset", "corpus")
+    )
 
 
 def _audio_files(root: Path) -> Iterator[Path]:

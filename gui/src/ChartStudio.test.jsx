@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { webcrypto } from 'node:crypto';
+import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import ChartStudio from './ChartStudio';
 
 const MOCK_CHART_LIST = {
@@ -83,8 +84,15 @@ const MOCK_CHART_DATA = {
 };
 
 describe('ChartStudio', () => {
+  afterEach(() => {
+    cleanup();
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
     HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
       setTransform: vi.fn(),
       fillRect: vi.fn(),
@@ -100,6 +108,85 @@ describe('ChartStudio', () => {
       restore: vi.fn(),
       setLineDash: vi.fn(),
     }));
+  });
+
+  it('leaves the loop for a meter change or a distant repeat without clearing the selection', async () => {
+    const original = Array.from({ length: 13 }, (_, i) => ({
+      time: 0.25 + i * 0.25, measure: i % 6 ? -1 : 1 + i / 6,
+    }));
+    const chart = {
+      ...MOCK_CHART_DATA, chart_id: 'practice', beats: original,
+      pulse: { choices: { original } },
+      meter_map: { time_signature_events: [
+        { time: 0.25, measure: 1, numerator: 6, denominator: 8 },
+        { time: 3.25, measure: 3, numerator: 4, denominator: 4 },
+      ] },
+    };
+    vi.stubGlobal('fetch', vi.fn(async url => {
+      if (url.endsWith('/charts')) return Response.json({ charts: [chart] });
+      if (url.endsWith('/practice')) return Response.json(chart);
+      if (url.endsWith('/edit')) return Response.json({ summary: {
+        preview: 'confirmed', section: 'Verse', start: 0.25, end: 3.25,
+        candidates: [{ id: 'second', start: 8, section: 'Return', shift: 0, edits: [], preserved: [], drift_ms: 0 }],
+      } });
+      return new Response(null, { status: 404 });
+    }));
+    render(<ChartStudio apiBase="" authHeaders={() => ({})} />);
+    fireEvent.click(await screen.findByText(/Pulse & bars/));
+    fireEvent.click(screen.getByText('Select & loop two bars'));
+    const loop = screen.getByLabelText('Loop Region');
+    fireEvent.click(screen.getByText('Bar 1 · 6/8'));
+    expect(loop.checked).toBe(true);
+    fireEvent.click(screen.getByText('Bar 3 · 4/4'));
+    expect(loop.checked).toBe(false);
+    expect(document.querySelector('audio').currentTime).toBe(3.25);
+    fireEvent.click(loop);
+    fireEvent.click(screen.getByText('Pin and compare repeats'));
+    fireEvent.click(await screen.findByText('Seek'));
+    expect(loop.checked).toBe(false);
+    expect(document.querySelector('audio').currentTime).toBe(8);
+    expect(screen.getByText(/Pinned Verse/)).toBeTruthy();
+    expect(screen.getByText('Pin and compare repeats').disabled).toBe(false);
+  });
+
+  it('keeps edited pulse and redo history after an unconfirmed export and a reload', async () => {
+    vi.stubGlobal('crypto', webcrypto);
+    const original = [{ time: 0.5, measure: -1 }, { time: 1, measure: 1 }, { time: 1.5, measure: -1 }];
+    const half = [original[0], original[1]];
+    const chart = {
+      ...MOCK_CHART_DATA, chart_id: 'practice', source_sha256: 'f'.repeat(64), beats: original,
+      pulse: { choices: { original, half } },
+      meter_map: { time_signature_events: [{ time: 1, measure: 1, numerator: 6, denominator: 8 }] },
+    };
+    const exports = [];
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+      if (url.endsWith('/charts')) return Response.json({ charts: [chart] });
+      if (url.endsWith('/practice')) return Response.json(chart);
+      if (url.endsWith('/export')) {
+        exports.push(JSON.parse(options.body));
+        return Response.json({ validated: false });
+      }
+      if (url.endsWith('/edit')) return Response.json({ notes: chart.notes.slice(1), anchors: [] });
+      return new Response(null, { status: 404 });
+    }));
+    const open = () => render(<ChartStudio apiBase="" authHeaders={() => ({})} />);
+    const originalTab = open();
+    fireEvent.click(await screen.findByText('Bar 1 · 6/8'));
+    expect(document.querySelector('audio').currentTime).toBe(1);
+    fireEvent.click(screen.getByText(/Pulse & bars/));
+    fireEvent.change(screen.getByLabelText('Preview pulse'), { target: { value: 'half' } });
+    fireEvent.click(screen.getByText('Lock preview'));
+    fireEvent.click(screen.getByRole('button', { name: /Naturalize Chords · Whole arrangement/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Undo \(2\)/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Validate & Export/i }));
+    await screen.findByText(/could not confirm a validated export/);
+    expect(exports[0]).toMatchObject({ beats: half, pulse_choice: 'half', source_sha256: chart.source_sha256 });
+    originalTab.unmount();
+    open();
+    await screen.findByText(/Recovered the draft/);
+    expect(screen.getByLabelText('Preview pulse').value).toBe('half');
+    fireEvent.click(screen.getByRole('button', { name: /Redo/ }));
+    expect(screen.getByRole('button', { name: /Undo \(2\)/ })).toBeTruthy();
   });
 
   it('loads available charts and exports a validated .feedpak on click', async () => {

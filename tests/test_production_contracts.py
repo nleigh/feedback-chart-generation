@@ -127,21 +127,44 @@ def test_cache_rejects_swapped_features(tmp_path: Path) -> None:
 
 
 def test_layer19_manifest_rejects_reused_song_id(tmp_path: Path) -> None:
-    import numpy as np
     import json
-    from src.ml.muscriptor_transcriber import _tap_cache_key
-    from src.models.crnn_contract import file_sha256
+    import numpy as np
+    import soundfile as sf
+    from src.ml.muscriptor_transcriber import _tap_receipt, tap_cache_key
+    from src.utils.hashing import file_sha256
     from src.training.trainers.audiofret import _verified_latent_manifest
 
     wav = tmp_path / "input.wav"
-    wav.write_bytes(b"take one")
-    key = _tap_cache_key(file_sha256(wav), "a" * 64, 18, 100, 5.0, 16000, None)
-    np.savez(tmp_path / "song.npz", key=json.dumps(key), features=np.ones((1, 1024)))
+    mono = np.zeros(1600, dtype=np.float32)
+    sf.write(wav, mono, 16000)
+    key = tap_cache_key(file_sha256(wav), "a" * 64, 18, 100, 5.0, 16000, None)
+    archive = tmp_path / "song.npz"
+    features = np.ones((10, 1024), dtype=np.float16)
+    state = "b" * 64
+    receipt = _tap_receipt(key, state, mono, features, None)
     manifest = [dict(song_id="song", guitar_16k=str(wav), guitar_22k=str(wav))]
-    assert _verified_latent_manifest(manifest, tmp_path)["song"] == file_sha256(
-        tmp_path / "song.npz"
-    )
-    wav.write_bytes(b"take two")
+    np.savez(archive, key=json.dumps(key), features=features)
+    with pytest.raises(ValueError, match="receipt"):
+        _verified_latent_manifest(manifest, tmp_path)
+
+    def write_archive() -> None:
+        np.savez(
+            archive,
+            key=json.dumps(key),
+            features=features,
+            state_sha256=state,
+            receipt=receipt,
+        )
+
+    write_archive()
+    assert _verified_latent_manifest(manifest, tmp_path)["song"] == file_sha256(archive)
+    features[0, 0] = 2
+    write_archive()
+    with pytest.raises(ValueError, match="payload"):
+        _verified_latent_manifest(manifest, tmp_path)
+    features[0, 0] = 1
+    write_archive()
+    sf.write(wav, np.ones_like(mono), 16000)
     with pytest.raises(ValueError, match="Mismatched"):
         _verified_latent_manifest(manifest, tmp_path)
 

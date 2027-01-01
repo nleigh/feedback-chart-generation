@@ -45,7 +45,7 @@ class _MockBlock(nn.Module):
     def __init__(self, index: int) -> None:
         super().__init__()
         self.index = index
-        self.scale = 19.0 if index == 18 else 1.0
+        self.register_buffer("scale", torch.tensor(19.0 if index == 18 else 1.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x * self.scale
@@ -226,6 +226,13 @@ class TestExtractLayer19Features:
         assert model.call_count == calls_after_first
         assert np.array_equal(first, second)
 
+        model.transformer.layers[18].scale.fill_(7.0)
+        changed = extract_muscriptor_layer19_features(
+            audio, 18, cache, model=model, forward=_forward
+        )
+        assert model.call_count == calls_after_first + 1
+        assert not np.array_equal(first, changed)
+        calls_after_first = model.call_count
         _write_tone(audio, seconds=0.55)
         third = extract_muscriptor_layer19_features(
             audio, 18, cache, model=model, forward=_forward
@@ -257,6 +264,57 @@ class TestExtractLayer19Features:
         assert projected.shape[1] == 256
         with np.load(cache) as stored:
             assert np.asarray(stored["projection"]).shape == (FEATURE_DIM, 256)
+
+    @pytest.mark.parametrize("field", ["features", "projection", "receipt"])
+    def test_receipt_rebuilds_modified_output(self, tmp_path: Path, field: str) -> None:
+        audio = _write_tone(tmp_path / "tone.wav", seconds=0.5)
+        cache = tmp_path / "tap.npz"
+        model = _MockEncoder()
+
+        def run() -> np.ndarray:
+            return extract_muscriptor_layer19_features(
+                audio,
+                18,
+                cache,
+                model=model,
+                forward=lambda c: _chunk_forward(model, c),
+                project_dim=4,
+                model_sha256="a" * 64,
+            )
+
+        run()
+        with np.load(cache) as stored:
+            data = dict(stored)
+        if field == "receipt":
+            del data[field]
+        else:
+            data[field][0, 0] += 1
+        np.savez(cache, **data)
+        repaired = run()
+        assert np.array_equal(repaired, run())
+        assert model.call_count == 2
+        model.transformer.layers[18].scale.fill_(7.0)
+        run()
+        assert model.call_count == 3
+
+    def test_failed_refresh_preserves_receipt(self, tmp_path: Path) -> None:
+        audio = _write_tone(tmp_path / "tone.wav", seconds=0.5)
+        cache = tmp_path / "tap.npz"
+        model = _MockEncoder()
+        extract_muscriptor_layer19_features(
+            audio, 18, cache, model=model, forward=lambda c: _chunk_forward(model, c)
+        )
+        original = cache.read_bytes()
+
+        def change_source(chunk: np.ndarray) -> torch.Tensor:
+            _write_tone(audio, seconds=0.6)
+            return _chunk_forward(model, chunk)
+
+        with pytest.raises(ValueError, match="inputs changed"):
+            extract_muscriptor_layer19_features(
+                audio, 18, cache, model=model, forward=change_source, force=True
+            )
+        assert cache.read_bytes() == original
 
     def test_force_recomputes(self, tmp_path: Path) -> None:
         audio = _write_tone(tmp_path / "tone.wav", seconds=0.5)

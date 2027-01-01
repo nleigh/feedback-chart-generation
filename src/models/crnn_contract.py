@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from src.utils.hashing import file_sha256 as file_sha256
+
 CONTRACT_VERSION = "crnn-artifact-v1"
 
 
@@ -19,15 +21,6 @@ def canonical_sha256(value: Any) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
-
-
-def file_sha256(path: str | Path) -> str:
-    """Hash the complete artifact bytes in bounded memory."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def runtime_contract() -> dict[str, Any]:

@@ -22,7 +22,6 @@ export async function recoverSubmission(base, headers, id, signal) {
   if (!validId(id)) throw new Error('Invalid submission ID');
   const { job_id: jobId } = await findSubmission(base, headers, id, signal);
   signal.throwIfAborted();
-  if (!validId(jobId)) throw new Error('Invalid job ID returned by Studio');
   const response = await fetch(`${base}/api/jobs/${jobId}`, { headers, signal });
   if (!response.ok) throw new Error(`Could not reopen job (${response.status}). Check job history.`);
   const job = await response.json();
@@ -37,13 +36,18 @@ export async function findSubmission(base, headers, id, signal) {
   for (const delay of [0, 250, 750, 1500]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     signal.throwIfAborted();
-    let response;
+    let response, payload;
     try {
       response = await fetch(`${base}/api/submissions/${id}`, { headers, signal });
-      if (response.ok) return await response.json();
+      if (response.ok) payload = await response.json();
     } catch {
       signal.throwIfAborted();
       continue;
+    }
+    signal.throwIfAborted();
+    if (response.ok) {
+      if (!validId(payload?.job_id)) throw new Error('Invalid job ID returned by Studio');
+      return payload;
     }
     if (response.status === 409) throw new Error(`Submission ${id} needs receipt repair. Contact the operator before retrying.`);
     if (response.status === 401 || response.status === 403) break;
@@ -68,7 +72,7 @@ export async function submitSpecialist(base, headers, form, controller) {
     if (response.ok) {
       const payload = await response.json();
       signal.throwIfAborted();
-      if (payload.job_id) return payload;
+      if (validId(payload?.job_id)) return payload;
     }
   } catch {
     signal.throwIfAborted();
@@ -76,6 +80,7 @@ export async function submitSpecialist(base, headers, form, controller) {
   }
   if (response.ok || response.status >= 500) return findSubmission(base, headers, id, signal);
   forgetSubmission(base, id);
+  delete controller.submissionId;
   const detail = (await response.json().catch(() => ({}))).detail;
   const reason = Array.isArray(detail)
     ? detail.map(item => `${item.loc?.at(-1) || 'Request'} — ${item.msg}`).join(', ')

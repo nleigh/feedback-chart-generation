@@ -47,7 +47,7 @@ class TestWhisperXLoaderPolicy:
             "segments": [{"text": "hello", "start": 0.0, "end": 1.0}],
         }
         backend.load_align_model.return_value = ("align", {})
-        backend.align.return_value = ({"word_segments": []}, None)
+        backend.align.return_value = {"segments": [], "word_segments": []}
         target = model.transcribe if stage == "transcribe" else getattr(backend, stage)
         result = target.return_value
 

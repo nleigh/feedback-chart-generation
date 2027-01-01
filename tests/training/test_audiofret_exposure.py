@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from scripts.finetune_tart_audiofret import CachedAudioFretDataset, _build_note_tokens
+from src.training.trainers.audiofret import audiofret_labels
 from src.training.audiofret_exposure import (
     balance_training_chunks,
     exposure_summary,
@@ -16,6 +17,39 @@ from src.training.audiofret_exposure import (
     validate_detector_context_cache,
 )
 from tests.training.test_audiofret_context import Tokenizer, make_song
+
+
+def test_audiofret_string_conventions() -> None:
+    """Match versioned low-to-high strings to legacy one-based targets."""
+    note = dict(start=0.0, duration=0.1, pitch=54, string=0, fret=12)
+    effective = [42, 47, 52, 57, 61, 66]
+    modern = dict(version=1, lead_notes=[note], effective_open_midi=effective, capo=2)
+    legacy = dict(
+        lead_notes=[dict(note, string=6)],
+        capo=2,
+        tuning_high_to_low=[64, 59, 55, 50, 45, 40],
+    )
+    targets, tuning, opens = audiofret_labels(modern)
+    assert (targets, tuning, opens) == audiofret_labels(legacy)
+    assert note["string"] == 0
+    assert _build_note_tokens(targets)[1] == ["TAB<6,12>", "TIME_SHIFT<100>"]
+    with pytest.raises(ValueError, match="string or fret"):
+        audiofret_labels(dict(legacy, lead_notes=[note]))
+    with pytest.raises(ValueError, match="pitch disagrees"):
+        audiofret_labels(dict(modern, lead_notes=[dict(note, string=1)]))
+    with pytest.raises(ValueError, match="tuning and capo"):
+        audiofret_labels(dict(modern, tuning_high_to_low=effective))
+
+
+@pytest.mark.parametrize(
+    "string,fret", [(0, 0), (7, 0), (1, -1), (1, 25), (True, 0), (2, 1.5)]
+)
+def test_no_clipping_audiofret_supervision(string: int, fret: float) -> None:
+    """Reject impossible supervised positions instead of changing the label."""
+    with pytest.raises(ValueError, match="string or fret"):
+        _build_note_tokens(
+            [dict(start=0.0, duration=0.1, pitch=52, string=string, fret=fret)]
+        )
 
 
 class TestDetectorCacheAdmission:

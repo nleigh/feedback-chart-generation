@@ -5,17 +5,28 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import hashlib
 import json
 import math
 import os
 import random
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
+from collections import deque
+from collections.abc import Iterator, Iterable
+from concurrent.futures import ProcessPoolExecutor, Future
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from src.training.random_state import capture_training_rng, restore_training_rng
+from src.training.corpus_schema import sha256
+from src.training.epoch_checkpoint import (
+    BestCheckpoint,
+    load_resume_state,
+    fitting_identity,
+)
+from src.training.stem_window_dataset import read_stem
 import numpy as np
 import soundfile as sf
 import torch
@@ -86,24 +97,23 @@ FROZEN_VELOCITY_OFFSET_WEIGHT = 0.1
 PHASE2_IR_RT60_SEC = (0.12, 0.35)
 
 
+def _regression_targets(events: list[float], frames: int, fps: int) -> np.ndarray:
+    """Sample the upper envelope of 50 ms triangles, including nearby outside events."""
+    if not events:
+        return np.zeros(frames, dtype=np.float32)
+    times = np.sort(np.asarray(events, dtype=np.float64))
+    grid = np.arange(frames, dtype=np.float64) / fps
+    boundaries = (times[:-1] + times[1:]) / 2
+    nearest = times[np.searchsorted(boundaries, grid)]
+    return np.clip(1.0 - 20.0 * np.abs(grid - nearest), 0.0, 1.0).astype(np.float32)
+
+
 def compute_regression_roll_1d(raw_offsets: np.ndarray, fps: int = 100) -> np.ndarray:
     """Convert sparse sub-frame onset/offset offsets into Kong triangle targets."""
-    step = 1.0 / float(fps)
-    out = np.ones_like(raw_offsets, dtype=np.float32)
-    locts = np.where(raw_offsets < 0.5)[0]
-    if len(locts) == 0:
-        return np.zeros_like(raw_offsets, dtype=np.float32)
-
-    idx = np.arange(len(raw_offsets), dtype=np.float32)
-    if len(locts) == 1:
-        nearest = np.full(len(raw_offsets), locts[0], dtype=np.int32)
-    else:
-        midpoints = (locts[:-1] + locts[1:]) // 2
-        bins = np.searchsorted(midpoints, np.arange(len(raw_offsets)), side="right")
-        nearest = locts[bins]
-    dist = step * (idx - nearest.astype(np.float32)) - raw_offsets[nearest]
-    out = 1.0 - np.clip(np.abs(dist), 0.0, 0.05) * 20.0
-    return out.astype(np.float32)
+    indices = np.flatnonzero(raw_offsets < 0.5)
+    return _regression_targets(
+        (indices / fps + raw_offsets[indices]).tolist(), len(raw_offsets), fps
+    )
 
 
 def estimate_note_velocities(
@@ -145,14 +155,13 @@ def build_stage1_segment_targets(
     frames_num = int(round(segment_seconds * fps)) + 1
     onset_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
     offset_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
-    reg_onset_raw = np.ones((frames_num, CLASSES_NUM), dtype=np.float32)
-    reg_offset_raw = np.ones((frames_num, CLASSES_NUM), dtype=np.float32)
+    attacks: dict[int, list[float]] = {}
+    releases: dict[int, list[float]] = {}
     frame_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
     velocity_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
     mask_roll = np.ones((frames_num, CLASSES_NUM), dtype=np.float32)
 
     seg_end = start_time + segment_seconds
-    active_pitches: set[int] = set()
 
     for note, vel in zip(lead_notes, lead_velocities):
         t_on = float(note["start"]) + timing_shift_sec
@@ -162,7 +171,8 @@ def build_stage1_segment_targets(
         p_idx = int(note["pitch"]) - BEGIN_NOTE
         if not (0 <= p_idx < CLASSES_NUM):
             continue
-        active_pitches.add(p_idx)
+        attacks.setdefault(p_idx, []).append(t_on - start_time)
+        releases.setdefault(p_idx, []).append(t_off - start_time)
         bgn_f = int(round((t_on - start_time) * fps))
         fin_f = int(round((t_off - start_time) * fps))
 
@@ -174,25 +184,19 @@ def build_stage1_segment_targets(
 
             if 0 <= bgn_f < frames_num:
                 onset_roll[bgn_f, p_idx] = 1.0
-                reg_onset_raw[bgn_f, p_idx] = (t_on - start_time) - (bgn_f / float(fps))
             else:
                 mask_roll[:f1, p_idx] = 0.0
 
             if 0 <= fin_f < frames_num:
                 offset_roll[fin_f, p_idx] = 1.0
-                reg_offset_raw[fin_f, p_idx] = (t_off - start_time) - (
-                    fin_f / float(fps)
-                )
             else:
                 mask_roll[f0:, p_idx] = 0.0
 
     reg_onset_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
     reg_offset_roll = np.zeros((frames_num, CLASSES_NUM), dtype=np.float32)
-    for k in active_pitches:
-        reg_onset_roll[:, k] = compute_regression_roll_1d(reg_onset_raw[:, k], fps=fps)
-        reg_offset_roll[:, k] = compute_regression_roll_1d(
-            reg_offset_raw[:, k], fps=fps
-        )
+    for k in attacks:
+        reg_onset_roll[:, k] = _regression_targets(attacks[k], frames_num, fps)
+        reg_offset_roll[:, k] = _regression_targets(releases[k], frames_num, fps)
 
     for rnote in rhythm_only_notes:
         r_on = float(rnote["start"]) + timing_shift_sec
@@ -340,10 +344,10 @@ def make_short_room_ir(
     *,
     rt60_sec: tuple[float, float] = PHASE2_IR_RT60_SEC,
 ) -> np.ndarray:
-    """Synthesize a peak-normalized short room impulse response (RT60 0.12–0.35 s).
+    """Synthesize a peak-normalized short room impulse response (RT60 0.12â€“0.35 s).
 
     Phase 2 of the two-phase rewind curriculum convolves with these short IRs
-    instead of heavy cabinet/piano reverb tails (arXiv:2609.11904 §3.2).
+    instead of heavy cabinet/piano reverb tails (arXiv:2609.11904 Â§3.2).
 
     Args:
         rng: Seeded generator driving the noise tail and RT60 draw.
@@ -399,7 +403,7 @@ def apply_phase2_augment(
 ) -> np.ndarray:
     """Apply the Phase-2 Sim2Real augmentation: stochastic noise + short room IR.
 
-    Per arXiv:2609.11904 §3.2 this chain **explicitly excludes** heavy
+    Per arXiv:2609.11904 Â§3.2 this chain **explicitly excludes** heavy
     parametric EQ and long piano reverb; it applies mild gain jitter,
     stochastic white noise, and short synthesized room IR convolution only.
 
@@ -477,7 +481,7 @@ class RewindStepRingBuffer:
     Phase 1 of the two-phase rewind curriculum pushes one checkpoint per
     optimizer step; when clean validation plateaus, the trainer rewinds to
     ``best_step - rewind_steps`` to escape sharp clean-only minima
-    (arXiv:2609.11904 §3.2). Entries beyond ``capacity`` evict oldest-first,
+    (arXiv:2609.11904 Â§3.2). Entries beyond ``capacity`` evict oldest-first,
     and the ring is reconstructed from disk on resume.
 
     Attributes:
@@ -734,9 +738,7 @@ class GuitarCorpusStage1Dataset(Dataset):
                 rec, SAMPLE_RATE
             )
             if self.preload_audio:
-                wav, sr = sf.read(wav_path, dtype="float32")
-                if wav.ndim > 1:
-                    wav = np.mean(wav, axis=-1, dtype=np.float32)
+                wav, sr = read_stem(wav_path, rec.get("guitar_16k_sha256"))
                 assert int(sr) == SAMPLE_RATE, f"Expected 16kHz wav, got {sr}"
                 vels: list[float] | None = estimate_note_velocities(
                     wav, lead_notes, sample_rate=SAMPLE_RATE
@@ -757,6 +759,7 @@ class GuitarCorpusStage1Dataset(Dataset):
                 {
                     "song_id": rec["song_id"],
                     "wav_path": wav_path,
+                    "stem_sha256": rec.get("guitar_16k_sha256"),
                     "waveform": wav,
                     "duration": dur,
                     "lead_notes": lead_notes,
@@ -825,7 +828,9 @@ class GuitarCorpusStage1Dataset(Dataset):
                 frac = Fraction(2.0 ** (float(semitones) / 12.0)).limit_denominator(200)
                 actual_rate = float(frac.numerator) / float(frac.denominator)
                 src_samples = max(1, int(round(self.window_samples * actual_rate)))
-            raw_slice = _read_mono_wav_slice(song["wav_path"], s0, src_samples)
+            raw_slice = _read_mono_wav_slice(
+                song["wav_path"], s0, src_samples, expected=song.get("stem_sha256")
+            )
             src_dur = src_samples / float(SAMPLE_RATE)
             rel_lead = [
                 {
@@ -877,6 +882,10 @@ class GuitarCorpusStage1Dataset(Dataset):
             timing_shift_sec=timing_shift,
             segment_seconds=self.window_seconds,
         )
+        rate = float(Fraction(2.0 ** (semitones / 12.0)).limit_denominator(200))
+        recorded = (song["duration"] - exact_start) / rate
+        if recorded < self.window_seconds:
+            targets["mask_roll"][max(0, math.ceil(recorded * FRAMES_PER_SECOND)) :] = 0
         out: dict[str, torch.Tensor] = {
             "waveform": torch.from_numpy(seg.astype(np.float32))
         }
@@ -909,7 +918,7 @@ def _match_pitch_f1(
     return matched, len(est_events), len(ref_notes)
 
 
-def _predict_song_probs(
+def predict_song_probs(
     model: torch.nn.Module,
     wav: np.ndarray,
     device: str,
@@ -918,58 +927,93 @@ def _predict_song_probs(
     use_bf16: bool = False,
 ) -> dict[str, np.ndarray]:
     """Run 50%-overlap enframe/deframe inference on one full 16kHz mono song."""
-    audio_len = len(wav)
-    pad_len = int(math.ceil(audio_len / SEGMENT_SAMPLES)) * SEGMENT_SAMPLES - audio_len
-    padded = np.concatenate([wav, np.zeros(pad_len, dtype=np.float32)])
-    segments: list[np.ndarray] = []
-    ptr = 0
-    while ptr + SEGMENT_SAMPLES <= len(padded):
-        segments.append(padded[ptr : ptr + SEGMENT_SAMPLES])
-        ptr += SEGMENT_SAMPLES // 2
-    batch_arr = np.stack(segments, axis=0)
-
-    outs: dict[str, list[np.ndarray]] = {
-        "reg_onset_output": [],
-        "reg_offset_output": [],
-        "frame_output": [],
-        "velocity_output": [],
+    if wav.ndim != 1 or not len(wav) or batch_size < 1:
+        raise ValueError("Expected nonempty mono audio and a positive batch size")
+    hop = SEGMENT_SAMPLES // 2
+    segment_count = 2 * math.ceil(len(wav) / SEGMENT_SAMPLES) - 1
+    total_frames = round(len(wav) * FRAMES_PER_SECOND / SAMPLE_RATE) + 1
+    hop_frames = (FRAMES_NUM - 1) // 2
+    trim = hop_frames // 2
+    deframed = {
+        key: np.empty((total_frames, CLASSES_NUM), dtype=np.float32)
+        for key in (
+            "reg_onset_output",
+            "reg_offset_output",
+            "frame_output",
+            "velocity_output",
+        )
     }
     model.eval()
     amp_enabled = bool(use_bf16 and str(device).startswith("cuda"))
     with torch.no_grad():
-        for i in range(0, len(batch_arr), batch_size):
-            chunk = torch.from_numpy(batch_arr[i : i + batch_size]).to(device)
+        for first in range(0, segment_count, batch_size):
+            count = min(batch_size, segment_count - first)
+            batch = np.zeros((count, SEGMENT_SAMPLES), dtype=np.float32)
+            for i in range(count):
+                start = (first + i) * hop
+                audio = wav[start : start + SEGMENT_SAMPLES]
+                batch[i, : len(audio)] = audio
+            chunk = torch.from_numpy(batch).to(device)
             if amp_enabled:
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     pred = model(chunk)
             else:
                 pred = model(chunk)
-            for k in outs:
-                outs[k].append(pred[k].detach().float().cpu().numpy())
-
-    total_frames = int(round(audio_len / float(SAMPLE_RATE) * FRAMES_PER_SECOND)) + 1
-    deframed: dict[str, np.ndarray] = {}
-    for k, parts in outs.items():
-        x = np.concatenate(parts, axis=0)
-        if x.shape[0] == 1:
-            y = x[0]
-        else:
-            x = x[:, :-1, :]
-            n_seg, seg_f, _ = x.shape
-            pieces = [x[0, : int(seg_f * 0.75)]]
-            for s_idx in range(1, n_seg - 1):
-                pieces.append(x[s_idx, int(seg_f * 0.25) : int(seg_f * 0.75)])
-            pieces.append(x[-1, int(seg_f * 0.25) :])
-            y = np.concatenate(pieces, axis=0)
-        deframed[k] = y[:total_frames]
+            for key, output in deframed.items():
+                values = pred[key].detach().float().cpu().numpy()
+                if values.shape != (count, FRAMES_NUM, CLASSES_NUM):
+                    raise ValueError(
+                        f"Unexpected Stage-1 output shape for {key}: {values.shape}"
+                    )
+                for i in range(count):
+                    segment = first + i
+                    base = segment * hop_frames
+                    left = trim if segment else 0
+                    right = (
+                        FRAMES_NUM
+                        if segment == segment_count - 1
+                        else hop_frames + trim
+                    )
+                    right = min(right, total_frames - base)
+                    if left < right:
+                        output[base + left : base + right] = values[i, left:right]
+            del pred
     return deframed
 
 
-def _flatten_rnn_parameters(model: torch.nn.Module) -> None:
+_predict_song_probs = predict_song_probs
+
+
+def flatten_rnn_parameters(model: torch.nn.Module) -> None:
     """Compact cuDNN RNN weight parameters into contiguous device memory."""
     for mod in model.modules():
         if isinstance(mod, torch.nn.RNNBase):
             mod.flatten_parameters()
+
+
+_flatten_rnn_parameters = flatten_rnn_parameters
+
+
+_Rolls = dict[str, np.ndarray]
+_Score = tuple[float, float, float, int, int, int]
+_Thresholds = tuple[float, float, float]
+
+
+def _predict_validation(
+    model: torch.nn.Module,
+    songs: list[dict[str, Any]],
+    device: str,
+    batch_size: int,
+    use_bf16: bool,
+) -> Iterator[_Rolls]:
+    flatten_rnn_parameters(model)
+    for song in songs:
+        wav = song.get("waveform")
+        if wav is None:
+            wav, _ = read_stem(song["wav_path"], song.get("stem_sha256"))
+        yield predict_song_probs(
+            model, wav, device, batch_size=batch_size, use_bf16=use_bf16
+        )
 
 
 def _decode_val_events(
@@ -1001,24 +1045,68 @@ def _decode_val_events(
     )
 
 
-def _decode_single_val_song(
-    args: tuple[
-        dict[str, np.ndarray],
-        list[dict[str, Any]],
-        float,
-        float,
-        float,
-        float,
-    ],
-) -> tuple[float, float, float, int, int, int]:
-    """Decode one float16 Stage-1 probability dict and return per-song F1 counts."""
-    probs_fp16, ref_notes, on_th, fr_th, off_th, onset_tol = args
-    est_notes = _decode_val_events(probs_fp16, on_th, fr_th, off_th)
-    tp, n_pred, n_ref = _match_pitch_f1(est_notes, ref_notes, onset_tol=onset_tol)
-    p = tp / max(1, n_pred)
-    r = tp / max(1, n_ref)
-    f1 = (2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0
-    return f1, p, r, tp, n_pred, n_ref
+def _decode_grid(
+    probs: _Rolls, refs: list[dict[str, Any]], grid: list[_Thresholds], onset_tol: float
+) -> list[_Score]:
+    """Decode all thresholds for one song, isolating decoder mutations."""
+    scores = []
+    for onset, frame, offset in grid:
+        events = _decode_val_events(probs, onset, frame, offset)
+        tp, predicted, actual = _match_pitch_f1(events, refs, onset_tol=onset_tol)
+        precision = tp / max(1, predicted)
+        recall = tp / max(1, actual)
+        f1 = 2 * precision * recall / (precision + recall) if tp else 0.0
+        scores.append((f1, precision, recall, tp, predicted, actual))
+    return scores
+
+
+def _score_songs(
+    predictions: Iterable[_Rolls],
+    references: list[list[dict[str, Any]]],
+    grid: list[_Thresholds],
+    workers: int,
+    onset_tol: float,
+) -> Iterator[list[_Score]]:
+    """Keep at most one pending song per worker and reduce in manifest order."""
+
+    def tasks() -> Iterator[tuple[_Rolls, list[dict[str, Any]]]]:
+        for rolls, notes in zip(predictions, references, strict=True):
+            yield (
+                {
+                    key: np.asarray(value, dtype=np.float16)
+                    for key, value in rolls.items()
+                },
+                notes,
+            )
+
+    if not references or not grid:
+        raise ValueError("Stage-1 scoring requires songs and threshold settings")
+    if workers <= 1:
+        for probs, refs in tasks():
+            yield _decode_grid(probs, refs, grid, onset_tol)
+        return
+    pending: deque[Future[list[_Score]]] = deque()
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for probs, refs in tasks():
+            pending.append(pool.submit(_decode_grid, probs, refs, grid, onset_tol))
+            if len(pending) == workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
+def _metrics(decoded: list[_Score]) -> dict[str, float]:
+    f1s, precs, recs, hits, predicted, actual = zip(*decoded, strict=True)
+    micro_p = sum(hits) / max(1, sum(predicted))
+    micro_r = sum(hits) / max(1, sum(actual))
+    micro_f1 = 2 * micro_p * micro_r / (micro_p + micro_r) if micro_p else 0.0
+    return {
+        "mean_f1": round(float(np.mean(f1s)), 4),
+        "mean_p": round(float(np.mean(precs)), 4),
+        "mean_r": round(float(np.mean(recs)), 4),
+        "micro_f1": round(micro_f1, 4),
+        "n_songs": len(decoded),
+    }
 
 
 def evaluate_stage1_on_songs(
@@ -1037,67 +1125,28 @@ def evaluate_stage1_on_songs(
     use_bf16: bool = False,
 ) -> tuple[dict[str, float], list[dict[str, np.ndarray]]]:
     """Decode all validation songs (in parallel on CPU) and compute @50ms Pitch F1."""
-    _flatten_rnn_parameters(model)
-    probs_list = cached_probs if cached_probs is not None else []
-    if cached_probs is None:
-        for song in val_songs:
-            wav = song.get("waveform")
-            if wav is None:
-                wav, _ = sf.read(str(song["wav_path"]), dtype="float32")
-                if wav.ndim > 1:
-                    wav = np.mean(wav, axis=-1, dtype=np.float32)
-            probs_list.append(
-                _predict_song_probs(
-                    model,
-                    wav,
-                    device,
-                    batch_size=infer_batch_size,
-                    use_bf16=use_bf16,
-                )
-            )
+    retained = cached_probs if cached_probs is not None else []
 
-    tasks = [
-        (
-            {k: np.asarray(v, dtype=np.float16) for k, v in probs.items()},
-            song["lead_notes"],
-            onset_threshold,
-            frame_threshold,
-            offset_threshold,
-            onset_tol,
-        )
-        for song, probs in zip(val_songs, probs_list)
-    ]
-    workers = max(1, min(int(decode_workers), len(tasks), os.cpu_count() or 1))
-    if workers <= 1 or len(tasks) < 4:
-        decoded = [_decode_single_val_song(t) for t in tasks]
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            decoded = list(pool.map(_decode_single_val_song, tasks))
+    def predictions() -> Iterator[_Rolls]:
+        if cached_probs is not None:
+            yield from cached_probs
+            return
+        for rolls in _predict_validation(
+            model, val_songs, device, infer_batch_size, use_bf16
+        ):
+            if keep_probs:
+                retained.append(rolls)
+            yield rolls
 
-    f1s = [row[0] for row in decoded]
-    precs = [row[1] for row in decoded]
-    recs = [row[2] for row in decoded]
-    tot_tp = sum(row[3] for row in decoded)
-    tot_pred = sum(row[4] for row in decoded)
-    tot_ref = sum(row[5] for row in decoded)
-
-    micro_p = tot_tp / max(1, tot_pred)
-    micro_r = tot_tp / max(1, tot_ref)
-    micro_f1 = (
-        (2.0 * micro_p * micro_r / (micro_p + micro_r))
-        if (micro_p + micro_r) > 0
-        else 0.0
+    workers = min(int(decode_workers), len(val_songs), os.cpu_count() or 1)
+    scores = _score_songs(
+        predictions(),
+        [song["lead_notes"] for song in val_songs],
+        [(onset_threshold, frame_threshold, offset_threshold)],
+        workers if len(val_songs) >= 4 else 1,
+        onset_tol,
     )
-    return (
-        {
-            "mean_f1": round(float(np.mean(f1s)), 4),
-            "mean_p": round(float(np.mean(precs)), 4),
-            "mean_r": round(float(np.mean(recs)), 4),
-            "micro_f1": round(micro_f1, 4),
-            "n_songs": len(val_songs),
-        },
-        probs_list if keep_probs else [],
-    )
+    return _metrics([row[0] for row in scores]), retained if keep_probs else []
 
 
 def _masked_bce(
@@ -1277,52 +1326,6 @@ def build_stage1_model(
     )
 
 
-_CAL_WORKER_PROBS_FP16: list[dict[str, np.ndarray]] = []
-_CAL_WORKER_REFS: list[list[dict[str, Any]]] = []
-
-
-def _init_cal_worker(
-    probs_fp16: list[dict[str, np.ndarray]],
-    refs: list[list[dict[str, Any]]],
-) -> None:
-    global _CAL_WORKER_PROBS_FP16, _CAL_WORKER_REFS
-    _CAL_WORKER_PROBS_FP16 = probs_fp16
-    _CAL_WORKER_REFS = refs
-
-
-def _eval_cal_grid_point(args: tuple[float, float, float]) -> dict[str, Any]:
-    on_th, fr_th, off_th = args
-    f1s: list[float] = []
-    precs: list[float] = []
-    recs: list[float] = []
-    tot_tp = tot_pred = tot_ref = 0
-    for probs_h, ref_notes in zip(_CAL_WORKER_PROBS_FP16, _CAL_WORKER_REFS):
-        est_notes = _decode_val_events(probs_h, on_th, fr_th, off_th)
-        tp, n_pred, n_ref = _match_pitch_f1(est_notes, ref_notes, onset_tol=0.050)
-        p = tp / max(1, n_pred)
-        r = tp / max(1, n_ref)
-        f1 = (2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0
-        f1s.append(f1)
-        precs.append(p)
-        recs.append(r)
-        tot_tp += tp
-        tot_pred += n_pred
-        tot_ref += n_ref
-    mp = tot_tp / max(1, tot_pred)
-    mr = tot_tp / max(1, tot_ref)
-    mf1 = (2.0 * mp * mr / (mp + mr)) if (mp + mr) > 0 else 0.0
-    return {
-        "onset_threshold": on_th,
-        "frame_threshold": fr_th,
-        "offset_threshold": off_th,
-        "mean_f1": round(float(np.mean(f1s)), 4),
-        "mean_p": round(float(np.mean(precs)), 4),
-        "mean_r": round(float(np.mean(recs)), 4),
-        "micro_f1": round(mf1, 4),
-        "n_songs": len(_CAL_WORKER_REFS),
-    }
-
-
 def interpolate_stage1_state_dict(
     sd_pre: dict[str, torch.Tensor], sd_ft: dict[str, torch.Tensor], alpha: float
 ) -> dict[str, torch.Tensor]:
@@ -1331,7 +1334,7 @@ def interpolate_stage1_state_dict(
 
 
 def calibrate_stage1_thresholds_parallel(
-    val_probs: list[dict[str, np.ndarray]],
+    val_probs: Iterable[_Rolls],
     val_refs: list[list[dict[str, Any]]],
     *,
     onset_grid: tuple[float, ...] = (0.12, 0.14, 0.17, 0.21, 0.25),
@@ -1340,35 +1343,18 @@ def calibrate_stage1_thresholds_parallel(
     max_workers: int = 8,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Calibrate Stage-1 post-processor thresholds in parallel using float16 IPC."""
-    probs_fp16 = [
-        {k: np.asarray(v, dtype=np.float16) for k, v in p.items()} for p in val_probs
-    ]
-    grid = [
-        (on_th, fr_th, offset_threshold) for on_th in onset_grid for fr_th in frame_grid
-    ]
-    cap = 6 if len(val_probs) > 40 else 8
-    workers = max(1, min(int(max_workers), cap, len(grid), os.cpu_count() or 1))
-    if workers <= 1 or len(grid) <= 1:
-        _init_cal_worker(probs_fp16, val_refs)
-        rows = [_eval_cal_grid_point(pt) for pt in grid]
-    else:
-        with ProcessPoolExecutor(
-            max_workers=workers,
-            initializer=_init_cal_worker,
-            initargs=(probs_fp16, val_refs),
-        ) as pool:
-            rows = list(pool.map(_eval_cal_grid_point, grid))
-
-    best = max(rows, key=lambda r: float(r["mean_f1"]))
-    best_th = {
-        "onset_threshold": float(best["onset_threshold"]),
-        "frame_threshold": float(best["frame_threshold"]),
-        "offset_threshold": float(best["offset_threshold"]),
-    }
-    best_metrics = {
-        k: best[k] for k in ("mean_f1", "mean_p", "mean_r", "micro_f1", "n_songs")
-    }
-    return best_th, best_metrics
+    grid = [(on, frame, offset_threshold) for on in onset_grid for frame in frame_grid]
+    cap = 6 if len(val_refs) > 40 else 8
+    workers = min(int(max_workers), cap, len(val_refs), os.cpu_count() or 1)
+    scores = _score_songs(val_probs, val_refs, grid, workers, 0.050)
+    rows = [_metrics(list(column)) for column in zip(*scores, strict=True)]
+    winner = max(range(len(rows)), key=lambda i: rows[i]["mean_f1"])
+    onset, frame, offset = grid[winner]
+    return {
+        "onset_threshold": float(onset),
+        "frame_threshold": float(frame),
+        "offset_threshold": float(offset),
+    }, rows[winner]
 
 
 def train_stage1(
@@ -1419,6 +1405,7 @@ def train_stage1(
             f"Unsupported Stage-1 curriculum '{curriculum}'. "
             f"Expected one of {SUPPORTED_CURRICULA}."
         )
+    hop_sec = window_sec if hop_sec is None else hop_sec
     if float(window_sec) <= 0 or float(hop_sec) <= 0:
         raise ValueError("window_sec and hop_sec must be positive")
     if float(hop_sec) > float(window_sec) + 1e-9:
@@ -1490,6 +1477,41 @@ def train_stage1(
     validate_source_groups(manifest)
     guard_flat_manifest_synthetic_isolation(manifest)
     ir_bank = load_cabinet_irs(ir_dir)
+    training_config = dict(
+        corpus=fitting_identity(manifest, "guitar_16k"),
+        base=sha256(resolved_pretrained),
+        cabinet_irs=[hashlib.sha256(ir.tobytes()).hexdigest() for ir in ir_bank],
+        architecture=norm_arch,
+        epochs=epochs,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        samples_per_epoch=samples_per_epoch,
+        lr=resolved_lr,
+        weight_decay=weight_decay,
+        ema_decay=ema_decay,
+        patience=patience,
+        pitch_shift_semitones=resolved_ps,
+        pitch_shift_prob=pitch_shift_prob,
+        aux_loss_weight=aux_loss_weight,
+        focal_gamma=focal_gamma,
+        use_bf16=resolved_bf16,
+        max_val_songs=max_val_songs,
+        preload_audio=preload_audio,
+        seed=seed,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
+        curriculum=norm_curriculum,
+        rewind_steps=rewind_steps,
+        freeze_velocity=freeze_velocity,
+        velocity_uncalibrated=velocity_uncalibrated,
+        tone_conditioning=tone_conditioning,
+        tone_dim=tone_dim,
+    )
+    resume_state = (
+        load_resume_state(state_ckpt_path, best_ckpt_path, training_config)
+        if resume
+        else None
+    )
     train_recs = [r for r in manifest if r.get("split") == "train"]
     val_recs = [r for r in manifest if r.get("split") == "val"]
     if max_val_songs is not None and int(max_val_songs) > 0:
@@ -1510,6 +1532,8 @@ def train_stage1(
         pitch_shift_prob=pitch_shift_prob,
         preload_audio=preload_audio,
         ir_bank=ir_bank,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
         seed=seed,
     )
     val_ds = GuitarCorpusStage1Dataset(
@@ -1553,6 +1577,8 @@ def train_stage1(
             tone_conditioning=tone_conditioning,
             tone_dim=tone_dim,
         )
+        if sha256(resolved_pretrained) != training_config["base"]:
+            raise ValueError("Changed Stage-1 weights while loading")
         model.to(device)
         _flatten_rnn_parameters(model)
 
@@ -1608,10 +1634,8 @@ def train_stage1(
         best_step = 0
         start_epoch = 1
         train_finished = False
-        if resume:
-            st = torch.load(
-                str(state_ckpt_path), map_location="cpu", weights_only=False
-            )
+        if resume_state is not None:
+            st = resume_state
             saved_arch = str(st.get("arch", "kong_crnn")).lower()
             if saved_arch != norm_arch:
                 raise ValueError(
@@ -1630,6 +1654,8 @@ def train_stage1(
             no_improve = int(st["no_improve"])
             history = list(st["history"])
             base_metrics = dict(st["base_metrics"])
+            best_file = BestCheckpoint(best_ckpt_path, st["best_checkpoint_sha256"])
+            restore_training_rng(st["rng_state"], train_ds.rng)
             train_finished = bool(st.get("train_finished", False))
             curriculum_phase = int(st.get("curriculum_phase", 1))
             rewind_done = bool(st.get("rewind_done", False))
@@ -1667,6 +1693,7 @@ def train_stage1(
                 },
                 best_ckpt_path,
             )
+            best_file = BestCheckpoint(best_ckpt_path, sha256(best_ckpt_path))
             history = [
                 {
                     "epoch": 0,
@@ -1813,7 +1840,7 @@ def train_stage1(
                     best_source = f"epoch_{epoch}_{'ema' if use_ema else 'raw'}"
                     chosen_model = ema_model if use_ema else model
                     chosen_metrics = ema_m if use_ema else raw_m
-                    _torch_save_atomic(
+                    best_file.stage(
                         {
                             "arch": norm_arch,
                             "iteration": global_step,
@@ -1822,7 +1849,6 @@ def train_stage1(
                             "val_metrics": chosen_metrics,
                             "source": best_source,
                         },
-                        best_ckpt_path,
                     )
                     print(
                         f"  -> Saved new best Stage-1 checkpoint ({best_source}, Val F1={best_f1:.4f})",
@@ -1896,9 +1922,14 @@ def train_stage1(
                         "best_step": best_step,
                         "window_sec": float(window_sec),
                         "hop_sec": float(hop_sec),
+                        "best_checkpoint_sha256": best_file.digest,
+                        "previous_best_sha256": best_file.previous,
+                        "rng_state": capture_training_rng(train_ds.rng),
+                        "training_config": training_config,
                     },
                     state_ckpt_path,
                 )
+                best_file.publish()
 
                 if stop_early:
                     print(
@@ -1931,9 +1962,8 @@ def train_stage1(
 
         train_ds.songs.clear()
         gc.collect()
-        best_ck = torch.load(
-            str(best_ckpt_path), map_location="cpu", weights_only=False
-        )
+        best_file.verify()
+        best_ck = torch.load(str(best_ckpt_path), map_location="cpu", weights_only=True)
         ft_state = best_ck["model"]
         val_refs = [s["lead_notes"] for s in val_ds.songs]
 
@@ -1952,12 +1982,8 @@ def train_stage1(
             cand_state = interpolate_stage1_state_dict(pre_state, ft_state, alpha)
             model.load_state_dict(cand_state, strict=True)
             model.to(device).eval()
-            _, val_probs = evaluate_stage1_on_songs(
-                model,
-                val_ds.songs,
-                device,
-                infer_batch_size=infer_batch_size,
-                use_bf16=resolved_bf16,
+            val_probs = _predict_validation(
+                model, val_ds.songs, device, infer_batch_size, resolved_bf16
             )
             cand_th, cand_metrics = calibrate_stage1_thresholds_parallel(
                 val_probs,
@@ -2106,7 +2132,7 @@ def main() -> None:
         default="none",
         choices=SUPPORTED_CURRICULA,
         help="Training curriculum (`two_phase_rewind` = clean phase 1 + "
-        "rewind + noise/short-IR phase 2 per arXiv:2609.11904 §3.2).",
+        "rewind + noise/short-IR phase 2 per arXiv:2609.11904 Â§3.2).",
     )
     parser.add_argument(
         "--rewind-steps",

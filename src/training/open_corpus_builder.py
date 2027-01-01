@@ -461,18 +461,21 @@ def prepare_corpus(
                     audit_record["tail_roundoff_notes"] = (
                         lead_adjusted + rhythm_adjusted
                     )
-                annotations = CorpusAnnotations(
-                    song_id=song_id,
-                    duration_sec=len(audio22) / 22050,
-                    effective_open_midi=tab.tuning,
-                    lead_notes=lead,
-                    rhythm_only_notes=rhythm,
-                    lag_audit=audit_record,
-                    capo=tab.capo,
-                    artist=source.artist,
-                    tuning_high_to_low=[
-                        value - tab.capo for value in reversed(tab.tuning)
-                    ],
+                annotations = CorpusAnnotations.model_validate(
+                    dict(
+                        technique_supervision=tab.technique_supervision,
+                        song_id=song_id,
+                        duration_sec=len(audio22) / 22050,
+                        effective_open_midi=tab.tuning,
+                        lead_notes=lead,
+                        rhythm_only_notes=rhythm,
+                        lag_audit=audit_record,
+                        capo=tab.capo,
+                        artist=source.artist,
+                        tuning_high_to_low=[
+                            value - tab.capo for value in reversed(tab.tuning)
+                        ],
+                    )
                 )
             except (ValueError, OSError, sf.LibsndfileError) as exc:
                 rejected.append(

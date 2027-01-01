@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -19,6 +20,55 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows job qualificati
 
 class TestWindowsCommand:
     """Run actual owned children and prove descendants are gone before return."""
+
+    @pytest.mark.asyncio
+    async def test_specialist_progress_denial_drains_descendant(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import _winapi
+        from src.pipeline import specialist_service
+
+        progress = tmp_path / "progress.json"
+        marker = tmp_path / "child.pid"
+        child = (
+            "import os,time,pathlib,json; "
+            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
+            f"pathlib.Path({str(progress)!r}).write_text(json.dumps(dict(stage='transcription'))); "
+            "time.sleep(30)"
+        )
+        parent = (
+            "import sys,subprocess,time; "
+            f"subprocess.Popen([sys._base_executable,'-c',{child!r}]); time.sleep(30)"
+        )
+        handle = None
+
+        async def launch(
+            *args: object, **kwargs: object
+        ) -> windows_command.CommandResult:
+            return await run_windows_command_async(
+                [sys._base_executable, "-c", parent], timeout_seconds=10
+            )
+
+        async def deny(stage: str, data: dict[str, object]) -> None:
+            nonlocal handle
+            assert stage == "transcription"
+            handle = _winapi.OpenProcess(0x100000, False, int(marker.read_text()))
+            assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            raise RuntimeError("cancelled during transcription")
+
+        from src.orchestration import windows_command
+
+        monkeypatch.setattr(specialist_service, "run_owned_command_async", launch)
+        try:
+            with pytest.raises(RuntimeError, match="transcription"):
+                await specialist_service.run_song_worker(
+                    {"work_dir": str(tmp_path)}, deny
+                )
+            assert handle is not None
+            assert _winapi.WaitForSingleObject(handle, 0) == 0
+        finally:
+            if handle is not None:
+                _winapi.CloseHandle(handle)
 
     def test_success_and_bounded_stderr(self, tmp_path):
         output = tmp_path / "stdout.bin"

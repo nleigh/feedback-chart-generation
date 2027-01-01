@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import soundfile as sf
 import torch
 
@@ -18,6 +20,36 @@ from src.audio.multimodal_stem_fusion import (
     fuse_misrouted_guitar_stems,
     separate_repeating_background_audio,
 )
+
+
+def test_runner_identity_detects_local_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hash source and model catalog changes without importing the GPU package."""
+    from src.audio import separator_worker
+
+    package = tmp_path / "audio_separator"
+    package.mkdir()
+    origin = package / "__init__.py"
+    origin.write_text("raise RuntimeError('must not import')")
+    module = package / "separator.py"
+    module.write_text("setting = 1")
+    catalog = package / "models.json"
+    catalog.write_text("{}")
+    monkeypatch.setattr(
+        separator_worker.util,
+        "find_spec",
+        lambda _: SimpleNamespace(origin=str(origin)),
+    )
+    monkeypatch.setattr(separator_worker.metadata, "version", lambda _: "fixed")
+    before = separator_worker.runner_identity()
+    module.write_text("setting = 2")
+    changed = separator_worker.runner_identity()
+    assert before["sources"] != changed["sources"]
+    catalog.write_text('{"model": "replacement"}')
+    assert changed["sources"] != separator_worker.runner_identity()["sources"]
+    monkeypatch.setattr(separator_worker.util, "find_spec", lambda _: None)
+    assert separator_worker.runner_identity() == {}
 
 
 class TestMultimodalStemFusion:
@@ -254,7 +286,7 @@ class TestMultimodalStemFusion:
         ckpt.write_bytes(b"ckpt")
         assert discover_roformer_guitar_checkpoint((tmp_path / "models",)) == ckpt
 
-        mix_wav = tmp_path / "clip_mix.wav"
+        mix_wav = tmp_path / "mix_44k.wav"
         import json
         import subprocess
 
@@ -272,7 +304,12 @@ class TestMultimodalStemFusion:
             (folder / "outputs.json").write_text(json.dumps(names))
 
         monkeypatch.setattr(subprocess, "run", separate)
-        monkeypatch.setattr("importlib.metadata.version", lambda _: "fixture")
+        runtime = dict(
+            package="fixture", sources="one", python="3.11", executable="test"
+        )
+        monkeypatch.setattr(
+            subprocess, "check_output", lambda *a, **kw: json.dumps(runtime)
+        )
         monkeypatch.setattr("src.config.get_env", lambda *_: "")
         out_dir = tmp_path / "roformer_stems"
         out_dir.mkdir()
@@ -300,6 +337,41 @@ class TestMultimodalStemFusion:
             mix_wav, out_dir, checkpoint_path=ckpt
         )
         assert len(calls) == 3
+        runtime["sources"] = "two"
+        _, changed = separate_guitar_stem_with_roformer_if_available(
+            mix_wav, out_dir, checkpoint_path=ckpt
+        )
+        assert not changed["cached"]
+        rewrap = tmp_path / "source.flac"
+        sf.write(rewrap, np.zeros((441, 2)), 44100)
+        _, reused = separate_guitar_stem_with_roformer_if_available(
+            rewrap, out_dir, checkpoint_path=ckpt
+        )
+        assert reused["cached"] and len(calls) == 4
+        receipt = out_dir / "separation.json"
+        data = json.loads(receipt.read_bytes())
+        data["files"]["drums"] = data["files"]["guitar"]
+        receipt.write_text(json.dumps(data))
+        _, rejected = separate_guitar_stem_with_roformer_if_available(
+            rewrap, out_dir, checkpoint_path=ckpt
+        )
+        assert not rejected["cached"] and len(calls) == 5
+        data = json.loads(receipt.read_bytes())
+        data["source"]["file_sha256"] = "0" * 64
+        receipt.write_text(json.dumps(data))
+        _, rejected = separate_guitar_stem_with_roformer_if_available(
+            rewrap, out_dir, checkpoint_path=ckpt
+        )
+        assert not rejected["cached"] and len(calls) == 6
+        probes = iter([runtime, {**runtime, "sources": "three"}])
+        monkeypatch.setattr(
+            subprocess, "check_output", lambda *a, **kw: json.dumps(next(probes))
+        )
+        with pytest.raises(ValueError, match="separator changed"):
+            separate_guitar_stem_with_roformer_if_available(
+                rewrap, out_dir, checkpoint_path=ckpt
+            )
+        assert len(calls) == 6
         stems_map = meta["stems_map"]
         assert isinstance(stems_map, dict)
         assert set(stems_map.keys()) == {

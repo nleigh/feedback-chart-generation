@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -11,6 +13,7 @@ import pretty_midi
 import pytest
 import soundfile as sf
 
+from src.utils.hashing import file_sha256
 from src.ml.muscriptor_transcriber import (
     MUSCRIPTOR_GUITAR_INSTRUMENTS,
     build_corroboration_rolls,
@@ -25,6 +28,92 @@ from src.ml.muscriptor_transcriber import (
     transcribe_guitar_corroboration,
     transcribe_guitar_with_muscriptor,
 )
+
+
+@pytest.fixture
+def named_weights(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Provide an offline Hugging Face revision for named-model cache tests."""
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(
+        "src.ml.muscriptor_transcriber._runner_identity", lambda: {"runner": "fixture"}
+    )
+    repo = tmp_path / "models--MuScriptor--muscriptor-large"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs/main").write_text("fixture")
+    weights = repo / "snapshots/fixture/model.safetensors"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"weights")
+    return weights
+
+
+def test_direct_runner_detects_same_size_module_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.ml.muscriptor_transcriber import _runner_identity
+
+    launcher = tmp_path / "Scripts" / "muscriptor.exe"
+    launcher.parent.mkdir()
+    launcher.write_bytes(b"runner")
+    module = (
+        tmp_path / "Lib" / "site-packages" / "muscriptor" / "transcription_model.py"
+    )
+    module.parent.mkdir(parents=True)
+    monkeypatch.setattr(
+        "shutil.which", lambda name: str(launcher) if name == "muscriptor" else None
+    )
+    assert _runner_identity() is None
+    module.write_bytes(b"first")
+    original = _runner_identity()
+    assert original is not None
+    module.write_bytes(b"other")
+    assert original != _runner_identity()
+
+
+def test_external_runner_is_bound_to_midi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.ml import muscriptor_transcriber as wrapper
+
+    launcher = tmp_path / "uvx"
+    launcher.write_bytes(b"first")
+    checkpoint = tmp_path / "model.safetensors"
+    checkpoint.write_bytes(b"fixture")
+    monkeypatch.setattr(wrapper.shutil, "which", lambda name: str(launcher))
+    monkeypatch.delenv("MUSCRIPTOR_UVX_VERSION", raising=False)
+    commands = []
+
+    def generate(cmd: list[str], **kwargs: object) -> MagicMock:
+        commands.append(cmd)
+        _write_sample_midi(Path(cmd[cmd.index("--output") + 1]))
+        return MagicMock(returncode=0, stdout="")
+
+    monkeypatch.setattr(wrapper.subprocess, "run", generate)
+
+    def cached() -> bool:
+        _, meta = transcribe_guitar_with_muscriptor(
+            np.zeros(1600, dtype=np.float32),
+            sample_rate=16000,
+            model=str(checkpoint),
+            cache_midi=tmp_path / "runner.mid",
+        )
+        return bool(meta["cached"])
+
+    assert not cached() and not cached()
+    monkeypatch.setenv("MUSCRIPTOR_UVX_VERSION", "0.4.0")
+    assert not cached() and cached()
+    assert "muscriptor==0.4.0" in commands[-1]
+    config = checkpoint.with_name("config.json")
+    config.write_text('{"version":1}')
+    assert not cached() and cached()
+    config.write_text('{"version":2}')
+    assert not cached()
+    launcher.write_bytes(b"other")
+    assert not cached()
+    monkeypatch.setenv("MUSCRIPTOR_UVX_VERSION", "0.4.1")
+    assert not cached()
+    monkeypatch.setenv("MUSCRIPTOR_UVX_VERSION", "latest")
+    with pytest.raises(ValueError, match="exact"):
+        cached()
 
 
 def _write_sample_midi(path: Path) -> Path:
@@ -55,6 +144,28 @@ def _write_sample_midi(path: Path) -> Path:
 
 class TestMuscriptorHelpers:
     """Tests for availability checks, CLI construction, and MIDI parsing."""
+
+    def test_duplicate_tempo_preserves_elapsed_ticks(self, tmp_path: Path) -> None:
+        import mido
+
+        path = tmp_path / "tempo.mid"
+        midi = mido.MidiFile(type=1, ticks_per_beat=480)
+        conductor = midi.add_track()
+        conductor.append(mido.MetaMessage("set_tempo", time=480, tempo=600000))
+        guitar = midi.add_track()
+        guitar.append(mido.Message("program_change", program=29))
+        guitar.append(mido.MetaMessage("set_tempo", time=480, tempo=600000))
+        guitar.append(mido.Message("note_on", note=64, time=240))
+        guitar.append(mido.Message("note_off", note=64, time=240))
+        midi.save(path)
+        notes, _ = parse_muscriptor_midi_notes(path)
+        assert len(notes) == 1
+        assert notes[0]["t"] == pytest.approx(0.8)
+        assert notes[0]["d"] == pytest.approx(0.3)
+        guitar[1].tempo = 400000
+        midi.save(path)
+        with pytest.raises(ValueError, match="Conflicting"):
+            parse_muscriptor_midi_notes(path)
 
     def test_model_selection_preserves_explicit_zero_shot(self, tmp_path: Path) -> None:
         weights = tmp_path / "model.safetensors"
@@ -164,7 +275,7 @@ class TestMuscriptorTranscriptionAndDispatch:
     """Tests for subprocess transcription and auto fallback corroboration."""
 
     def test_lora_cache_binds_audio_model_routing_and_origin(
-        self, tmp_path: Path
+        self, tmp_path: Path, named_weights: Path
     ) -> None:
         weights = tmp_path / "model.safetensors"
         weights.write_bytes(b"checkpoint")
@@ -236,7 +347,9 @@ class TestMuscriptorTranscriptionAndDispatch:
             transcribe_guitar_with_muscriptor(wav, cache_midi=cache)
         assert not cache.exists()
 
-    def test_transcribe_uses_phase_safe_mono_and_cache(self, tmp_path: Path) -> None:
+    def test_transcribe_uses_phase_safe_mono_and_cache(
+        self, tmp_path: Path, named_weights: Path
+    ) -> None:
         sr = 16000
         t = np.linspace(0.0, 0.25, sr // 4, dtype=np.float32)
         wave = np.stack(
@@ -275,13 +388,64 @@ class TestMuscriptorTranscriptionAndDispatch:
         assert meta2["cached"] is True
         assert notes2 == notes1
 
+        flac = tmp_path / "rewrapped.flac"
+        stereo, rate = sf.read(wav_path, dtype="int16")
+        sf.write(flac, stereo, rate, subtype="PCM_16")
+        with patch("subprocess.run", side_effect=_fake_run) as invoke:
+
+            def cached(path: Path, phase_safe: bool = True) -> bool:
+                return bool(
+                    transcribe_guitar_with_muscriptor(
+                        path, cache_midi=cache_mid, phase_safe=phase_safe
+                    )[1]["cached"]
+                )
+
+            assert cached(flac)
+            sf.write(flac, stereo[:, ::-1], rate, subtype="PCM_16")
+            assert not cached(flac)
+            sf.write(flac, stereo, rate // 2, subtype="PCM_16")
+            assert not cached(flac)
+            sf.write(flac, stereo, rate, subtype="PCM_16")
+            assert not cached(flac, False) and cached(flac, False)
+            assert not cached(wav_path, False)
+            assert invoke.call_count == 4
+
+        with (
+            patch("src.ml.muscriptor_transcriber.shutil.which", return_value="uvx"),
+            patch(
+                "src.ml.muscriptor_transcriber.subprocess.run", side_effect=_fake_run
+            ) as rerun,
+        ):
+            cache_mid.write_bytes(b"x" * cache_mid.stat().st_size)
+            transcribe_guitar_with_muscriptor(wav_path, cache_midi=cache_mid)
+            named_weights.write_bytes(b"changed")
+            transcribe_guitar_with_muscriptor(wav_path, cache_midi=cache_mid)
+            sf.write(wav_path, wave * 0.5, sr)
+            transcribe_guitar_with_muscriptor(wav_path, cache_midi=cache_mid)
+            transcribe_guitar_with_muscriptor(
+                wav_path, cache_midi=cache_mid, beam_size=2
+            )
+            cache_mid.with_suffix(".mid.receipt.json").write_text("{")
+            transcribe_guitar_with_muscriptor(
+                wav_path, cache_midi=cache_mid, beam_size=2
+            )
+            assert rerun.call_count == 5
+
     def test_corroboration_auto_prefers_muscriptor_and_caches_json(
-        self, tmp_path: Path
+        self, tmp_path: Path, named_weights: Path
     ) -> None:
         wav_path = tmp_path / "lead.wav"
-        wav_path.write_bytes(b"")
+        sf.write(wav_path, np.zeros(441), 44100)
         fake_notes = [{"t": 1.0, "d": 0.3, "midi": 64, "source": "muscriptor"}]
         fake_meta = {"enabled": True, "backend": "muscriptor_large", "note_count": 1}
+
+        def transcribe(*args: object, cache_midi: Path, **kwargs: object):
+            _write_sample_midi(cache_midi)
+            return fake_notes, dict(
+                fake_meta,
+                midi_path=str(cache_midi),
+                midi_sha256=file_sha256(cache_midi),
+            )
 
         with (
             patch(
@@ -290,7 +454,7 @@ class TestMuscriptorTranscriptionAndDispatch:
             ),
             patch(
                 "src.ml.muscriptor_transcriber.transcribe_guitar_with_muscriptor",
-                return_value=(fake_notes, fake_meta),
+                side_effect=transcribe,
             ) as mock_ms,
         ):
             notes1, meta1 = transcribe_guitar_corroboration(
@@ -306,24 +470,127 @@ class TestMuscriptorTranscriptionAndDispatch:
                 cache_dir=tmp_path,
             )
 
-        assert mock_ms.call_count == 1
+            assert mock_ms.call_count == 1
+            flac = tmp_path / "lead.flac"
+            sf.write(flac, np.zeros(441), 44100, subtype="PCM_16")
+            replay, hit = transcribe_guitar_corroboration(
+                flac, muscriptor_model="large", cache_dir=tmp_path
+            )
+            assert replay == notes1 and hit["cache_reason"] == "equivalent PCM"
+            assert hit["source"]["file_sha256"] == file_sha256(wav_path)
+            assert hit["request_file_sha256"] == file_sha256(flac)
+            assert hit["request_path"] == str(flac.resolve())
+            midi = Path(meta1["midi_path"])
+            midi.write_bytes(b"x" * midi.stat().st_size)
+            transcribe_guitar_corroboration(
+                wav_path, muscriptor_model="large", cache_dir=tmp_path
+            )
+            assert mock_ms.call_count == 2
+            note_cache = next(tmp_path.glob("muscriptor_large_*_notes.json"))
+            payload = json.loads(note_cache.read_bytes())
+            payload["notes"][0]["midi"] = 65
+            note_cache.write_text(json.dumps(payload))
+            repaired, _ = transcribe_guitar_corroboration(
+                wav_path, muscriptor_model="large", cache_dir=tmp_path
+            )
+            assert repaired == fake_notes
+            assert mock_ms.call_count == 3
+            from src.ml import muscriptor_transcriber as wrapper
+
+            read = wrapper._read_notes
+
+            def swap(path: Path, identity: dict[str, Any]) -> Any:
+                result = read(path, identity)
+                sf.write(flac, np.ones(441), 44100, subtype="PCM_16")
+                return result
+
+            with (
+                patch.object(wrapper, "_read_notes", side_effect=swap),
+                pytest.raises(ValueError, match="changed during cache read"),
+            ):
+                transcribe_guitar_corroboration(
+                    flac, muscriptor_model="large", cache_dir=tmp_path
+                )
         assert notes1 == fake_notes
         assert notes2 == fake_notes
         assert meta1["backend"] == "muscriptor_large"
         assert meta2["cached"] is True
         assert len(list(tmp_path.glob("muscriptor_large_*_notes.json"))) == 1
 
+    def test_yourmt3_cache_requires_stable_inputs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ml import muscriptor_transcriber as mt
+
+        audio = tmp_path / "source.wav"
+        sf.write(audio, np.zeros(441), 44100)
+        weights = tmp_path / "model.ckpt"
+        weights.write_bytes(b"one")
+        monkeypatch.setattr(mt, "discover_yourmt3_checkpoint", lambda: weights)
+        monkeypatch.setattr(mt, "is_yourmt3_available", lambda path: True)
+        monkeypatch.setattr(mt, "unload_yourmt3_model", lambda: None)
+        monkeypatch.setattr(mt, "yourmt3_runtime", lambda: None)
+        monkeypatch.setattr(
+            mt,
+            "transcribe_guitar_with_yourmt3",
+            lambda *a, **kw: ([], {"note_count": 0}),
+        )
+
+        def run(origin: float = 0.0) -> bool:
+            _, meta = transcribe_guitar_corroboration(
+                audio, corroborator="yourmt3", cache_dir=tmp_path, origin_sec=origin
+            )
+            return bool(meta["cached"])
+
+        assert not run() and not run()
+        assert not list(tmp_path.glob("*.json"))
+        monkeypatch.setattr(mt, "yourmt3_runtime", lambda: {"device": "cpu"})
+        assert not run() and run()
+        assert not run(1.0)
+        weights.write_bytes(b"two")
+        assert not run()
+        monkeypatch.setattr(mt, "yourmt3_runtime", lambda: {"device": "cuda"})
+        assert not run()
+        before = set(tmp_path.glob("*.json"))
+
+        def replace_weights(
+            *args: object, **kwargs: object
+        ) -> tuple[list[object], dict[str, int]]:
+            weights.write_bytes(b"new")
+            return [], {"note_count": 0}
+
+        monkeypatch.setattr(mt, "transcribe_guitar_with_yourmt3", replace_weights)
+        original_read = mt._read_notes
+        with patch.object(mt, "_read_notes") as read:
+
+            def replace_after_read(path: Path, identity: dict[str, object]) -> object:
+                result = original_read(path, identity)
+                assert result is not None
+                weights.write_bytes(b"old")
+                return result
+
+            read.side_effect = replace_after_read
+            with pytest.raises(ValueError, match="inputs changed"):
+                run()
+        with pytest.raises(ValueError, match="inputs changed"):
+            run(2.0)
+        assert set(tmp_path.glob("*.json")) == before
+
     def test_corroboration_auto_falls_back_to_yourmt3_on_muscriptor_error(
         self, tmp_path: Path
     ) -> None:
         wav_path = tmp_path / "lead.wav"
-        wav_path.write_bytes(b"audio-v1")
+        sf.write(wav_path, np.zeros(441), 44100)
         ymt_notes = [{"t": 0.5, "d": 0.2, "midi": 60, "source": "yourmt3"}]
         ymt_meta = {"backend": "yourmt3_yptf_moe_nops", "note_count": 1}
         checkpoint = tmp_path / "yourmt3.ckpt"
         checkpoint.write_bytes(b"weights")
 
         with (
+            patch(
+                "src.ml.muscriptor_transcriber.DEFAULT_MUSCRIPTOR_LORA",
+                tmp_path / "absent.safetensors",
+            ),
             patch(
                 "src.ml.muscriptor_transcriber.is_muscriptor_available",
                 return_value=True,
@@ -344,6 +611,10 @@ class TestMuscriptorTranscriptionAndDispatch:
                 return_value=(ymt_notes, ymt_meta),
             ),
             patch("src.ml.muscriptor_transcriber.unload_yourmt3_model") as mock_unload,
+            patch(
+                "src.ml.muscriptor_transcriber.yourmt3_runtime",
+                return_value={"device": "cpu"},
+            ),
         ):
             notes, meta = transcribe_guitar_corroboration(
                 wav_path, corroborator="auto", cache_dir=tmp_path
@@ -351,8 +622,15 @@ class TestMuscriptorTranscriptionAndDispatch:
             _, replay = transcribe_guitar_corroboration(
                 wav_path, corroborator="auto", cache_dir=tmp_path
             )
+            receipt = next(tmp_path.glob("yourmt3_*_notes.json"))
+            assert "403 gated" not in receipt.read_text()
+            receipt.write_text("{")
+            repaired, _ = transcribe_guitar_corroboration(
+                wav_path, corroborator="auto", cache_dir=tmp_path
+            )
+            assert repaired == ymt_notes
             original_stat = wav_path.stat()
-            wav_path.write_bytes(b"audio-v2")
+            sf.write(wav_path, np.ones(441), 44100)
             os.utime(
                 wav_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns)
             )
@@ -365,19 +643,26 @@ class TestMuscriptorTranscriptionAndDispatch:
         assert "403 gated" in meta["muscriptor_fallback_reason"]
         assert replay["cached"] is True
         assert (
-            changed["cache_identity"]["audio"]["sha256"]
-            != replay["cache_identity"]["audio"]["sha256"]
+            changed["cache_identity"]["audio"]["pcm_sha256"]
+            != replay["cache_identity"]["audio"]["pcm_sha256"]
         )
-        assert mock_unload.call_count == 2
+        assert mock_unload.call_count == 3
         assert len(list(tmp_path.glob("yourmt3_*_notes.json"))) == 2
 
     def test_role_aware_cache_rejects_changed_selected_midi(
-        self, tmp_path: Path
+        self, tmp_path: Path, named_weights: Path
     ) -> None:
         wav_path = tmp_path / "lead.wav"
-        wav_path.write_bytes(b"audio")
+        sf.write(wav_path, np.zeros(441), 44100)
         checkpoint = tmp_path / "role-aware.safetensors"
         checkpoint.write_bytes(b"weights")
+
+        def generate(*args: object, cache_midi: Path, **kwargs: object):
+            _write_sample_midi(cache_midi)
+            return [dict(t=0.2, d=0.3, midi=62)], {
+                "midi_sha256": file_sha256(cache_midi)
+            }
+
         with (
             patch("src.ml.muscriptor_transcriber.DEFAULT_MUSCRIPTOR_LORA", checkpoint),
             patch(
@@ -386,10 +671,7 @@ class TestMuscriptorTranscriptionAndDispatch:
             ),
             patch(
                 "src.ml.muscriptor_transcriber.transcribe_guitar_with_muscriptor",
-                side_effect=lambda *_args, **_kwargs: (
-                    [dict(t=0.2, d=0.3, midi=62)],
-                    {},
-                ),
+                side_effect=generate,
             ) as transcribe,
         ):
             _, first = transcribe_guitar_corroboration(wav_path, cache_dir=tmp_path)
@@ -467,3 +749,54 @@ class TestStage1ProbabilityFusion:
         )
         assert count == 2
         assert fused["reg_onset_output"][50, 64 - 21] > 0.22
+
+
+def test_interrupted_midi_publication_does_not_authorize_reuse(
+    tmp_path: Path, named_weights: Path
+) -> None:
+    """A MIDI without the final receipt cannot be reused on retry."""
+    from src.pipeline.stages.transcription import verified_muscriptor_midi
+
+    midi = tmp_path / "cached.mid"
+    audio = np.zeros((1600, 2), dtype=np.float32)
+
+    def run(cmd: list[str], **kwargs: object) -> MagicMock:
+        _write_sample_midi(Path(cmd[cmd.index("--output") + 1]))
+        return MagicMock(returncode=0, stdout="")
+
+    def transcribe(rate: int = 16000):
+        return transcribe_guitar_with_muscriptor(
+            audio, sample_rate=rate, cache_midi=midi
+        )
+
+    with (
+        patch("src.ml.muscriptor_transcriber.shutil.which", return_value="uvx"),
+        patch(
+            "src.ml.muscriptor_transcriber.subprocess.run", side_effect=run
+        ) as runner,
+    ):
+        with (
+            patch(
+                "src.ml.muscriptor_transcriber._write_cache",
+                side_effect=OSError("interrupted"),
+            ),
+            pytest.raises(OSError, match="interrupted"),
+        ):
+            transcribe()
+        assert midi.is_file()
+        assert not transcribe()[1]["cached"]
+        assert transcribe()[1]["cached"]
+        assert not transcribe(24000)[1]["cached"]
+        audio[0, 0] = 0.5
+        _, meta = transcribe(24000)
+        assert not meta["cached"]
+        assert runner.call_count == 4
+        assert verified_muscriptor_midi(meta) == midi
+        with pytest.raises(ValueError, match="digest"):
+            verified_muscriptor_midi({"midi_path": str(midi)})
+        midi.write_bytes(b"x" * midi.stat().st_size)
+        with pytest.raises(ValueError, match="changed"):
+            verified_muscriptor_midi(meta)
+        named_weights.unlink()
+        assert not transcribe(24000)[1]["cached"]
+        assert not transcribe(24000)[1]["cached"]

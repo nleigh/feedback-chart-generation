@@ -26,6 +26,17 @@ _GC_FULL_INTERVAL = 50
 _gc_test_counter = 0
 
 
+@pytest.fixture
+def isolated_recipe_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep long-recording fixtures independent of installed model libraries."""
+    from src.pipeline import recipe_assets
+
+    monkeypatch.setattr(
+        recipe_assets, "resolve_models_dir", lambda: tmp_path / "models"
+    )
+    monkeypatch.setattr(recipe_assets, "resolve_tart_trial", lambda: tmp_path / "trial")
+
+
 @pytest.fixture(autouse=True)
 def clean_memory_cache() -> Iterator[None]:
     """Free the PyTorch GPU cache each test; run a full GC periodically.

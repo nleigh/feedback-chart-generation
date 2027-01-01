@@ -148,3 +148,28 @@ class TestGPUWorkerCancellation:
         assert await second_result == {"guitar": "second"}
         await asyncio.wait_for(first.queue.join(), 3)
         await asyncio.wait_for(second.queue.join(), 3)
+
+
+@pytest.mark.asyncio
+async def test_progress_failure_drains_owned_worker(tmp_path, monkeypatch) -> None:
+    """Wait for native cleanup after the specialist progress callback fails."""
+    from src.pipeline import specialist_service
+
+    drained = asyncio.Event()
+
+    async def command(*args, **kwargs):
+        (tmp_path / "progress.json").write_text('{"stage":"transcription"}')
+        try:
+            await asyncio.sleep(5)
+        finally:
+            await asyncio.sleep(0)
+            drained.set()
+
+    async def reject(stage: str, data: dict[str, object]) -> None:
+        assert stage == "transcription"
+        raise RuntimeError("Progress denied")
+
+    monkeypatch.setattr(specialist_service, "run_owned_command_async", command)
+    with pytest.raises(RuntimeError, match="Progress denied"):
+        await specialist_service.run_song_worker({"work_dir": str(tmp_path)}, reject)
+    assert drained.is_set()

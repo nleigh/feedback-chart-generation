@@ -142,6 +142,7 @@ class SongState:
         self, request: SongRequest, callback: Callable[[str], None] | None
     ) -> None:
         self.export_diagnostics: dict[str, dict] = {}
+        self.timing_sync: dict[str, Any] = {"status": "not_requested"}
         self.additional_artifacts: dict[str, Path] = {}
         self.request = request
         self._callback = callback
