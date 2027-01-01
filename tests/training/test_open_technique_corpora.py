@@ -169,3 +169,92 @@ class TestGoatAdapter:
         assert sources[0].artist == "Session X"
         with pytest.raises(ValueError, match="not a directory"):
             list(iter_goat_recordings(tmp_path / "missing"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "https://zenodo.org/records/10159492?download=1",
+        "https://doi.org/10.5281/zenodo.10159492",
+        "doi:10.5281/zenodo.10159492",
+        "ＡＧ-ＰＴ-set",
+    ],
+)
+def test_partial_aliases_mask_before_sampling(tmp_path: Path, source: str) -> None:
+    from src.training.trainers import technique
+
+    wav = _write_wav(tmp_path / "audio.wav", seconds=1)
+    path = tmp_path / "labels.json"
+    notes: list[dict] = [
+        dict(start=0.05 * i, duration=0.04, string=0, fret=3, techniques=["slide"])
+        for i in range(13)
+    ]
+    row = dict(version=1, dataset=source, lead_notes=notes)
+    path.write_text(json.dumps(row))
+    assert technique.extract_song_technique_dataset(path, wav) == ([], [])
+    extract = technique.extract_song_temporal_technique_dataset
+    assert len(extract(path, wav)[-1]) == 0
+    notes[-1].update(verified_techniques=["bend"], techniques=["bend", "slide"])
+    path.write_text(json.dumps(row))
+    labels = extract(path, wav, max_notes=1)[-1]
+    assert len(labels) == 1 and np.isfinite(labels).sum() == 1
+    assert labels[0, technique.TECHNIQUE_CLASSES_V2.index("bend")] == 1
+
+
+def test_preserve_partial_labels_when_reading_json(tmp_path: Path) -> None:
+    from src.training.corpus_readers import read_local_tab
+    from src.training.trainers.technique import _supervised_notes
+
+    path = tmp_path / "tab.json"
+    row = dict(
+        verified_techniques=["bend", "slide"],
+        lead_notes=[
+            dict(
+                start=0,
+                duration=0.4,
+                string=0,
+                fret=3,
+                techniques=["bend", "slide"],
+                verified_techniques=["bend"],
+            ),
+            dict(
+                start=0.5,
+                duration=0.4,
+                string=0,
+                fret=1,
+                techniques=[],
+                verified_techniques=[],
+            ),
+        ],
+    )
+    path.write_text(json.dumps(row))
+    tab = read_local_tab(path, list(STANDARD_E_TUNING))
+    notes = _supervised_notes(dict(lead_notes=[note.model_dump() for note in tab.lead]))
+    assert len(notes) == 1
+    assert notes[0]["techniques"] == ["bend"]
+    row["verified_techniques"] = ["slide"]
+    path.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="exceeds"):
+        read_local_tab(path, list(STANDARD_E_TUNING))
+
+
+def test_unknown_labels_are_excluded_from_temporal_fit() -> None:
+    from src.ml.temporal_technique_head import fit_temporal_technique_head
+    from src.ml.neural_guitar_heads import TECHNIQUE_CLASSES_V2
+    import torch
+
+    frames = np.zeros((2, 8, 92), dtype=np.float32)
+    masks = np.ones((2, 8), dtype=bool)
+    statics = np.zeros((2, 4), dtype=np.float32)
+    labels = np.full((2, len(TECHNIQUE_CLASSES_V2)), np.nan, dtype=np.float32)
+    with pytest.raises(ValueError, match="verified"):
+        fit_temporal_technique_head(frames, masks, statics, labels, epochs=1)
+    labels[:, 0] = [0.0, 1.0]
+    model, metrics = fit_temporal_technique_head(
+        frames, masks, statics, labels, epochs=1
+    )
+    assert all(torch.isfinite(weight).all() for weight in model.parameters())
+    observed = metrics["class_metrics"]
+    assert observed[TECHNIQUE_CLASSES_V2[0]]["known"] == 2
+    assert observed[TECHNIQUE_CLASSES_V2[1]]["unknown"] == 2
+    assert observed[TECHNIQUE_CLASSES_V2[1]]["f1"] is None

@@ -23,12 +23,44 @@ from src.models.chord_events import flatten_chord_notes
 from src.pipeline import song_workflow as workflow
 from src.pipeline.stages import (
     arrangements,
+    ingest,
     pitch_backends,
     qa_review,
     refinement,
     separation,
     transcription,
 )
+
+
+@pytest.mark.parametrize(
+    "capacity",
+    [{"ok": False}, {"ok": True, "checked": False, "reason": "probe_failed:offline"}],
+)
+def test_failed_preflight_releases_gpu_before_transcription(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: dict[str, object]
+) -> None:
+    """Stop before transcription when GPU capacity is low or unknown."""
+    source = tmp_path / "source.wav"
+    sf.write(source, np.zeros(44100, dtype=np.float32), 44100)
+    lock = Mock()
+    probe = Mock(return_value=capacity)
+    monkeypatch.setattr(workflow, "CrossProcessGPULock", Mock(return_value=lock))
+    monkeypatch.setattr(ingest, "check_phase_a_vram_preflight", probe)
+    stages: list[str] = []
+    with pytest.raises(RuntimeError, match="accelerator capacity"):
+        workflow.chart_song(
+            source,
+            work_dir=tmp_path / "work",
+            title="Fixture",
+            artist="Fixture",
+            qa_mode="none",
+            vlm_base_url="http://localhost:9999",
+            progress_callback=stages.append,
+        )
+    probe.assert_called_once_with(vlm_base_url="http://localhost:9999")
+    assert not stages
+    lock.acquire.assert_called_once()
+    lock.release.assert_called_once()
 
 
 def test_compact_grips_reaches_feedpak_and_companion_exports(
@@ -78,6 +110,9 @@ def test_compact_grips_reaches_feedpak_and_companion_exports(
         ),
     ]
     monkeypatch.setattr(workflow, "CrossProcessGPULock", Mock())
+    monkeypatch.setattr(
+        ingest, "check_phase_a_vram_preflight", Mock(return_value={"ok": True})
+    )
     monkeypatch.setattr(
         transcription,
         "detect_tuning_and_capo_from_audio",
@@ -194,6 +229,15 @@ def test_compact_grips_reaches_feedpak_and_companion_exports(
             compact_grips=enabled,
         )
         assert result["qa_completion"]["completed"] is False
+        timing_path = work / "timing_sync.json"
+        if mode == "none":
+            assert result["timing_sync"] == {"status": "not_requested"}
+            assert not timing_path.exists()
+        else:
+            timing = json.loads(timing_path.read_bytes())
+            assert result["timing_sync"] == timing
+            assert timing["feedpak_sha256"] == result["qa_completion"]["feedpak_sha256"]
+            assert timing["status"] == "inconclusive"
         vocal_bundle = work / "vocal_octave_listening.zip"
         if separated and mode != "none":
             octave = result["vocal_octave_review"]
@@ -344,6 +388,8 @@ def test_compact_grips_reaches_feedpak_and_companion_exports(
             )
         if mode == "frontier":
             frontier = json.loads(Path(result["frontier_qa_packet"]).read_text())
+            assert frontier["timing_sync"] == result["timing_sync"]
+            assert frontier["feedpak_sha256"] == result["timing_sync"]["feedpak_sha256"]
             assert frontier["rhythm_listening"] == result["rhythm_listening"]
             assert frontier["vocal_octave_review"] == result["vocal_octave_review"]
             assert frontier["keyboard_chord_preview"] == json.loads(

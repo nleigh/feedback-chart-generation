@@ -20,6 +20,7 @@ const authHeaders = () => {
 function App() {
   const [studioOpened, setStudioOpened] = useState(false);
   const submission = useRef(null);
+  const [restoreRequest, setRestoreRequest] = useState(() => ({ id: savedSubmission(API_BASE) }));
   const [currentView, setCurrentView] = useState('inference'); // 'inference' or 'training'
   const [file, setFile] = useState(null);
   const [qaMode, setQaMode] = useState('');
@@ -31,7 +32,7 @@ function App() {
   const [jobIdInput, setJobIdInput] = useState('');
   const [jobId, setJobId] = useState('');
   const progressCursor = useRef({ jobId: '', id: '' });
-  const [status, setStatus] = useState('idle'); // 'idle', 'uploading', 'processing', 'complete', 'error', 'cancelled'
+  const [status, setStatus] = useState(restoreRequest.id ? 'recovering' : 'idle');
   const [currentStep, setCurrentStep] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [events, setEvents] = useState([]);
@@ -64,12 +65,14 @@ function App() {
 
   const fetchJobLogs = useCallback(async (targetJobId) => {
     if (!targetJobId) return;
+    const active = submission.current;
     try {
       const res = await fetch(`${API_BASE}/api/jobs/${targetJobId}/logs`, {
         headers: authHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
+        if (active !== submission.current) return;
         if (data.logs && Array.isArray(data.logs)) {
           setLogs(data.logs);
         }
@@ -111,25 +114,28 @@ function App() {
 
   const fetchReport = useCallback(async (targetJobId) => {
     if (!targetJobId) return;
+    const active = submission.current;
     try {
       const res = await fetch(`${API_BASE}/api/jobs/${targetJobId}/report`, {
         headers: authHeaders(),
       });
-      if (res.ok) setReport(await res.json());
-      else setReport(null);
+      const result = res.ok ? await res.json() : null;
+      if (active === submission.current) setReport(result);
     } catch {
-      setReport(null);
+      if (active === submission.current) setReport(null);
     }
   }, []);
 
   const fetchQaImages = useCallback(async (targetJobId) => {
     if (!targetJobId) return;
+    const active = submission.current;
     try {
       const res = await fetch(`${API_BASE}/api/jobs/${targetJobId}/qa-images`, {
         headers: authHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
+        if (active !== submission.current) return;
         setQaImages(Array.isArray(data.images) ? data.images : []);
       }
     } catch {
@@ -139,12 +145,14 @@ function App() {
 
   const fetchCheckpoints = useCallback(async (targetJobId) => {
     if (!targetJobId) return;
+    const active = submission.current;
     try {
       const res = await fetch(`${API_BASE}/api/jobs/${targetJobId}/checkpoints`, {
         headers: authHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
+        if (active !== submission.current) return;
         setCheckpoints(Array.isArray(data.completed) ? data.completed : []);
         setReplayable(Boolean(data.replayable_from_qa));
       }
@@ -196,9 +204,12 @@ function App() {
     if ((status === 'processing' || status === 'uploading') && jobId) {
       if (progressCursor.current.jobId !== jobId) progressCursor.current = { jobId, id: '' };
       const cursor = progressCursor.current;
+      const active = submission.current;
       const handleSseEvent = (eventType, rawData) => {
+        if (controller.signal.aborted || active !== submission.current) return false;
         try {
           const parsed = JSON.parse(rawData);
+          if (parsed.job_id && parsed.job_id !== jobId) return false;
           if (parsed.workflow) setWorkflow(parsed.workflow);
           if (eventType === 'snapshot') eventType = terminalEventForStatus(parsed.status) || parsed.stage || 'snapshot';
 
@@ -248,16 +259,19 @@ function App() {
         headers: authHeaders(),
         signal: controller.signal,
         lastEventId: cursor.id,
-        onId: (id) => { cursor.id = id; },
+        onId: (id) => {
+          if (!controller.signal.aborted && active === submission.current) cursor.id = id;
+        },
         onEvent: ({ event, data }) => handleSseEvent(event, data),
         onSnapshot: (snapshot) => {
+          if (snapshot.job_id !== jobId) return false;
           const terminalEvent = terminalEventForStatus(snapshot.status);
           if (terminalEvent) return handleSseEvent(terminalEvent, JSON.stringify(snapshot));
           return false;
         },
       }).catch((error) => {
-        if (error.name !== 'AbortError') {
-          setStatus('error');
+        if (!controller.signal.aborted && active === submission.current && error.name !== 'AbortError') {
+          setStatus('disconnected');
           setErrorMessage(error.message);
         }
       });
@@ -267,26 +281,26 @@ function App() {
   }, [jobId, status, fetchJobLogs]);
 
   useEffect(() => {
-    const id = savedSubmission(API_BASE);
+    const id = restoreRequest.id;
     if (!id) return;
     const controller = new AbortController();
     controller.submissionId = id;
     submission.current = controller;
     recoverSubmission(API_BASE, authHeaders(), id, controller.signal).then(job => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || submission.current !== controller) return;
       setJobId(job.job_id);
       setWorkflow(job.workflow || 'specialist');
       setStatus(({ COMPLETED: 'complete', FAILED: 'error', CANCELLED: 'cancelled' })[job.status] || 'processing');
       if (job.stage) setCurrentStep(job.stage);
       if (job.error) setErrorMessage(job.error);
     }).catch(error => {
-      if (!controller.signal.aborted) {
-        setStatus('error');
+      if (!controller.signal.aborted && submission.current === controller) {
+        setStatus('disconnected');
         setErrorMessage(error.message);
       }
     });
     return () => controller.abort();
-  }, []);
+  }, [restoreRequest]);
 
   useEffect(() => {
     if (['complete', 'cancelled'].includes(status)) forgetSubmission(API_BASE, submission.current?.submissionId);
@@ -327,10 +341,18 @@ function App() {
     }
   };
 
+  const beginAttempt = (retainSubmission = false) => {
+    if (!retainSubmission) forgetSubmission(API_BASE, submission.current?.submissionId);
+    submission.current?.abort();
+    submission.current = new AbortController();
+    return submission.current;
+  };
+
   const startProcessing = async () => {
     if (!file || !qaMode) return;
     setWorkflow('specialist');
 
+    setErrorMessage('');
     setStatus('uploading');
     setEvents([
       {
@@ -341,9 +363,7 @@ function App() {
     ]);
     setCurrentStep('upload');
 
-    submission.current?.abort();
-    const controller = new AbortController();
-    submission.current = controller;
+    const controller = beginAttempt();
     const formData = new FormData();
     formData.append('file', file);
     formData.append('qa_mode', qaMode);
@@ -354,15 +374,24 @@ function App() {
     }
 
     try {
-      const payload = await submitSpecialist(API_BASE,authHeaders(),formData,controller);
+      const payload = await submitSpecialist(API_BASE, authHeaders(), formData, controller);
       if (controller.signal.aborted) return;
       setJobId(payload.job_id);
       setStatus('processing');
     } catch (err) {
       if (controller.signal.aborted) return;
-      console.error(err);
-      setStatus('error');
+      setStatus(controller.submissionId ? 'disconnected' : 'error');
       setErrorMessage(err.message);
+    }
+  };
+
+  const reconnect = () => {
+    setErrorMessage('');
+    if (jobId) {
+      setStatus('processing');
+    } else {
+      setStatus('recovering');
+      setRestoreRequest({ id: submission.current.submissionId });
     }
   };
 
@@ -375,8 +404,10 @@ function App() {
       setErrorMessage('Invalid job ID. Enter a 32-character hex job ID.');
       return;
     }
+    const controller = beginAttempt();
+    setReport(null);
     setErrorMessage('');
-    setStatus('processing');
+    setStatus('recovering');
     setJobId(normalizedId);
     setEvents([
       {
@@ -396,6 +427,8 @@ function App() {
       }
       const data = await res.json();
 
+      if (controller.signal.aborted) return;
+      if (data.job_id !== normalizedId) throw Error('Job ID mismatch. Check job history.');
       let mappedStatus = 'processing';
       if (data.status === 'COMPLETED') mappedStatus = 'complete';
       else if (data.status === 'FAILED') mappedStatus = 'error';
@@ -408,10 +441,12 @@ function App() {
 
       // 2. Fetch logs & events
       await fetchJobLogs(normalizedId);
+      if (controller.signal.aborted) return;
       fetchReport(normalizedId);
       fetchQaImages(normalizedId);
       fetchCheckpoints(normalizedId);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setJobId('');
       setStatus('error');
       setErrorMessage(err.message);
@@ -421,6 +456,7 @@ function App() {
   const replayJob = async (targetJobId) => {
     const source = targetJobId || jobId;
     if (!source) return;
+    const controller = beginAttempt();
     try {
       const response = await fetch(`${API_BASE}/api/jobs/${source}/replay`, {
         method: 'POST',
@@ -431,6 +467,7 @@ function App() {
         throw new Error(`Replay failed (${response.status}): ${detail}`);
       }
       const payload = await response.json();
+      if (controller.signal.aborted) return;
       setJobId(payload.job_id);
       setStatus('processing');
       setCurrentStep('replay_start');
@@ -447,22 +484,42 @@ function App() {
       setCheckpoints([]);
       setReplayable(false);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setErrorMessage(err.message);
     }
   };
 
   const cancelProcessing = async () => {
-    if (!jobId) { resetState(); return; }
+    const id = submission.current?.submissionId;
+    if (!jobId && !id) { resetState(); return; }
+    const controller = jobId ? submission.current : beginAttempt(true);
+    if (id) controller.submissionId = id;
+    setStatus('cancelling');
+    setErrorMessage('');
     try {
-      const response = await fetch(`${API_BASE}/api/jobs/${jobId}/cancel`, {
+      const target = jobId ? `jobs/${jobId}` : `submissions/${id}`;
+      const response = await fetch(`${API_BASE}/api/${target}/cancel`, {
         method: 'POST',
         headers: authHeaders(),
       });
       if (!response.ok) throw new Error(`Cancellation failed: ${response.status}`);
       const result = await response.json();
+      if (controller.signal.aborted) return;
+      if (result.job_id && /^[0-9a-f]{32}$/.test(result.job_id) && (!jobId || jobId === result.job_id)) {
+        setJobId(result.job_id);
+      } else if (!jobId && result.status === 'CANCELLED' && !result.job_id) {
+        forgetSubmission(API_BASE, id);
+        setStatus('idle');
+        setCurrentStep('');
+        return;
+      } else {
+        throw Error('Could not confirm cancellation. Reconnect to check progress.');
+      }
       setStatus(({ COMPLETED: 'complete', FAILED: 'error', CANCELLED: 'cancelled' })[result.status] || 'processing');
       setCurrentStep('');
     } catch (err) {
+      if (controller.signal.aborted) return;
+      setStatus('disconnected');
       setErrorMessage(err.message);
     }
   };
@@ -550,7 +607,19 @@ function App() {
       {currentView === 'inference' ? (
         <main className="main-content">
           {!jobId && errorMessage && <div role="alert">{errorMessage}</div>}
-          {!isPipelineActive ? (
+          {status === 'disconnected' && !jobId ? (
+            <div className="qa-completion">
+              <p>Studio could not confirm this submission. Reconnect to check it without sending another upload.</p>
+              <button type="button" className="btn-secondary" onClick={reconnect}>Reconnect to submission</button>
+              <button type="button" className="btn-secondary" onClick={cancelProcessing}>Cancel submission</button>
+              <button type="button" className="btn-secondary" onClick={resetState}>Return to uploads</button>
+            </div>
+          ) : status === 'recovering' ? (
+            <div role="status">
+              {jobId ? 'Opening saved job…' : 'Reconnecting to the last submission…'}
+              <button type="button" className="btn-secondary" onClick={resetState}>Return to uploads</button>
+            </div>
+          ) : !isPipelineActive ? (
             <FileDropzone
               file={file}
               qaMode={qaMode}
@@ -587,6 +656,7 @@ function App() {
               jobId={jobId}
               sourceName={file?.name || `Job: ${jobId}`}
               onCancel={cancelProcessing}
+              onReconnect={reconnect}
               onDownload={downloadArtifact}
               onReset={resetState}
               onReplay={() => replayJob(jobId)}

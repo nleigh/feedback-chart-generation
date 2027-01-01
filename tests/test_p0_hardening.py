@@ -10,6 +10,7 @@ from unittest.mock import patch
 from tests.studio.test_chart_studio import _create_sample_feedpak
 
 import numpy as np
+import pytest
 
 from scripts.chart_long_audio import chart_long_audio, verify_manifest_complete
 from src.audio.long_audio_splitter import (
@@ -84,6 +85,7 @@ class TestBendClippingOnShortenedSustains:
         assert "vibrato" in note["techniques"]
 
 
+@pytest.mark.usefixtures("isolated_recipe_assets")
 class TestPartialLongAudioManifestPreservation:
     """Verify T-SPOT-4 preserves earlier completed parts and records SHA-256 digests."""
 

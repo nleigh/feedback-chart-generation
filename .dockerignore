@@ -4,6 +4,7 @@
 **/.env
 **/.env.*
 .venv
+.venv-stem-fission
 .venv311
 .pytest_cache
 .ruff_cache

@@ -1,3 +1,4 @@
+import ConversionReport from './ConversionReport';
 import { useState, useMemo, useEffect } from 'react';
 import { PIPELINE_STAGES, LEGACY_STAGES } from '../constants/pipelineStages';
 
@@ -41,6 +42,7 @@ export function PipelineVisualizer({
   jobId,
   sourceName,
   onCancel,
+  onReconnect,
   onDownload,
   onReset,
   selectedStageId,
@@ -463,6 +465,15 @@ export function PipelineVisualizer({
         </div>
       )}
 
+      {status === 'disconnected' && (
+        <div role="alert" className="qa-completion">
+          <strong>Progress disconnected</strong>
+          <p>{errorMessage}</p>
+          <p>The job may still be running. Reconnect to check its status without restarting it.</p>
+          <button type="button" className="btn-secondary" onClick={onReconnect}>Reconnect to job</button>
+        </div>
+      )}
+
       {/* Error Banner */}
       {status === 'error' && errorMessage && (
         <div className="pipeline-error-card">
@@ -538,6 +549,13 @@ export function PipelineVisualizer({
         </div>
       )}
 
+      {status === 'complete' && report?.additional_formats?.includes('gp5') && (
+        <ConversionReport format="GP5" report={report.gp5_interchange} />
+      )}
+      {status === 'complete' && report?.additional_formats?.includes('musicxml') && (
+        <ConversionReport format="MusicXML" report={report.musicxml_interchange} />
+      )}
+
       {/* Actions Toolbar */}
       <div className="pipeline-actions-bar">
         {status === 'complete' && (
@@ -551,7 +569,7 @@ export function PipelineVisualizer({
           ))}</>
         )}
 
-        {(status === 'processing' || status === 'uploading') && (
+        {(status === 'processing' || status === 'uploading' || status === 'disconnected') && (
           <button type="button" className="btn-cancel" onClick={onCancel}>
             🛑 Cancel Job
           </button>

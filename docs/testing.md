@@ -9,11 +9,11 @@
 | `make test` | Parallel unit & contract suite (`pytest -n 4 --no-cov`). |
 | `make test-fast` | Quiet parallel unit & contract run (`-q`). |
 | `make test-cov` | Parallel unit & contract run with `src/` coverage report. |
-| `make test-integration` | Provisioned corpus, native extractor, and GPU integration tests (`pytest -m integration -n 0 --no-cov`). |
+| `make test-integration` | Run the integration profile, including the Redis recovery tests (`pytest -m integration -n 0 --no-cov`). |
 | `make lint` | `ruff check .` and `ruff format --check .`. |
 | `make typecheck` | `mypy src` strict type-checking contract. |
 | `make gui-check` | Frontend ESLint, Vitest unit suite, and production Vite bundle build in `gui/`. |
-| `make smoke` | TART patch sync check + FeedPak packaging smoke & frozen environment check (`scripts/ci_check.py --full`). |
+| `make smoke` | FeedPak packaging, public scope and frozen environment checks (`scripts/ci_check.py --full`). |
 | `make ci` | Runs `lint`, `typecheck`, `test`, `smoke`, and `gui-check` end-to-end. |
 
 On Windows PowerShell without `make`, run commands directly via `.\.venv\Scripts\python.exe`:
@@ -23,6 +23,13 @@ On Windows PowerShell without `make`, run commands directly via `.\.venv\Scripts
 .\.venv\Scripts\python.exe -m pre_commit run --all-files
 .\.venv\Scripts\python.exe scripts/ci_check.py --full
 ```
+
+## Optional checks
+
+- Set `FEEDBACK_TEST_REDIS_URL` to a disposable Redis instance before running the integration profile. The tests create temporary queues and exercise worker crashes and cancellation.
+- Set `FEEDBACK_TART_TRIAL` to your local trial folder containing `upstream/` and use `USE_TF=0` to exercise the optional fretting and duration tests. The MuScriptor tokenizer and adapter tests need an importable MuScriptor package.
+- Follow the [independent playback checks](packaging-and-formats.md#independent-playback-checks) to verify GP5 and MusicXML fixtures with alphaTab.
+- Exercise process ownership on both Linux and Windows. Checks that require the other platform are skipped locally.
 
 ## Installed Core Wheel Qualification
 

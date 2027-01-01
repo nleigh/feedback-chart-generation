@@ -13,6 +13,7 @@ const FALLBACK_STAGES = {
   separator: [
     { id: 'roformer', description: 'BS-Roformer' },
     { id: 'demucs', description: 'Demucs (6 stems)' },
+    { id: 'stem_fission', description: 'Stem Fission Large + BS-Roformer' },
     { id: 'none', description: 'Off' },
   ],
   pitch_transcriber: [

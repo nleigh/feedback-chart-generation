@@ -9,6 +9,27 @@ from src.pipeline import chart_long_audio_cli as cli
 from src.pipeline import recipe_assets
 
 
+@pytest.mark.usefixtures("isolated_recipe_assets")
+def test_recipe_binds_only_selected_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not load an optional worker for automatic separation."""
+    from src.audio import stem_fission_runner
+
+    monkeypatch.setenv("MUSCRIPTOR_UVX_VERSION", "1.2.3")
+    first = cli._chart_identity((), "auto")
+    assert "stem_fission" not in first
+    monkeypatch.setenv("MUSCRIPTOR_UVX_VERSION", "1.2.4")
+    assert first != cli._chart_identity((), "auto")
+    monkeypatch.setattr(
+        stem_fission_runner, "verified_identity", lambda: {"worker": "first"}
+    )
+    selected = cli._chart_identity((), "stem_fission")
+    assert selected["stem_fission"] == {"worker": "first"}
+    monkeypatch.setattr(
+        stem_fission_runner, "verified_identity", lambda: {"worker": "second"}
+    )
+    assert selected != cli._chart_identity((), "stem_fission")
+
+
 def test_default_assets_change_recipe_without_manual_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

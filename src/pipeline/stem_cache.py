@@ -3,23 +3,26 @@ from __future__ import annotations
 import hashlib
 from importlib.metadata import version
 import json
+import logging
 from pathlib import Path
+import re
 from typing import Any
 
 import soundfile as sf
 import yaml
 
+from src.audio.admission import bounded_blocks
+from src.audio.long_audio_splitter import MAX_SONG_SECONDS
+from src.utils.hashing import file_sha256
+
 CONTRACT = "demucs-stem-cache-v1"
+logger = logging.getLogger(__name__)
 STEMS = frozenset({"drums", "bass", "other", "vocals", "guitar", "piano", "backing"})
 
 
 def file_digest(path: str | Path) -> str:
     """Hash complete file bytes without caching a mutable path's identity."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return file_sha256(path)
 
 
 def separator_identity() -> str | None:
@@ -63,9 +66,20 @@ def separator_identity() -> str | None:
             "runner": file_digest(
                 Path(__file__).parents[1] / "ml" / "demucs_runner.py"
             ),
+            "admission": file_digest(
+                Path(__file__).parents[1] / "audio" / "admission.py"
+            ),
+            "libsndfile": sf.__libsndfile_version__,
             "packages": {
                 name: version(name)
-                for name in ("demucs", "torch", "torchaudio", "julius", "soundfile")
+                for name in (
+                    "demucs",
+                    "torch",
+                    "torchaudio",
+                    "julius",
+                    "soundfile",
+                    "numpy",
+                )
             },
         }
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -115,23 +129,90 @@ def verified_stems(
         return False
 
 
-def decoded_digest(path: Path) -> str:
-    """Identify ordered sample frames independently of container timestamps."""
+def _pcm_record(path: Path) -> dict[str, Any]:
     digest = hashlib.sha256(b"pcm-f32le-v1")
     with sf.SoundFile(path) as stream:
         digest.update(str((stream.samplerate, stream.channels, stream.frames)).encode())
-        for block in stream.blocks(blocksize=65536, dtype="float32", always_2d=True):
+        for block in bounded_blocks(stream):
             digest.update(block.astype("<f4", copy=False).tobytes())
-    return digest.hexdigest()
+        return {
+            "preprocessing": "pcm-f32le-v1",
+            "pcm_sha256": digest.hexdigest(),
+            "sample_rate": stream.samplerate,
+            "frames": stream.frames,
+            "channel_order": ["mono"] if stream.channels == 1 else ["left", "right"],
+        }
+
+
+def decoded_digest(path: Path) -> str:
+    """Identify ordered sample frames independently of container timestamps."""
+    return str(_pcm_record(path)["pcm_sha256"])
+
+
+def source_record(path: Path) -> dict[str, Any]:
+    """Bind the input container to the ordered samples delivered to separation."""
+    digest = file_digest(path)
+    record = _pcm_record(path)
+    if file_digest(path) != digest:
+        raise ValueError("Input changed during decoding")
+    return {"file_sha256": digest, **record}
+
+
+def source_binding(source: dict[str, Any]) -> str:
+    """Detect changes to the recorded container or PCM metadata."""
+    return hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+
+
+def compare_source(
+    source: dict[str, Any], original: object, binding: object
+) -> tuple[bool, str]:
+    """Permit rewraps only when all sample and preprocessing fields match."""
+    if (
+        not isinstance(original, dict)
+        or not isinstance(original.get("file_sha256"), str)
+        or not re.fullmatch("[0-9a-f]{64}", original["file_sha256"])
+        or binding != source_binding(original)
+    ):
+        return False, "invalid source evidence"
+    if original != {**source, "file_sha256": original["file_sha256"]}:
+        return False, "source changed"
+    return True, "identical file" if source == original else "equivalent PCM"
+
+
+def _cache_decision(
+    paths: dict[str, str],
+    evidence: object,
+    source: dict[str, Any],
+    identity: str | None,
+) -> tuple[bool, str]:
+    if not identity:
+        return False, "unverified separator"
+    if not isinstance(evidence, dict):
+        return False, "missing receipt"
+    stems = evidence.copy()
+    match, reason = compare_source(
+        source, stems.pop("source", None), stems.pop("source_sha256", None)
+    )
+    if not match:
+        return False, reason
+    if stems.get("separator_sha256") != identity:
+        return False, "separator changed"
+    if not verified_stems(paths, stems, source["pcm_sha256"], identity):
+        return False, "invalid stem evidence"
+    return True, reason
 
 
 def require_short_audio(path: Path) -> None:
     """Reject unknown and long recordings before loading samples into RAM."""
-    info = sf.info(path)
-    if info.frames <= 0 or info.samplerate <= 0 or info.frames > 600 * info.samplerate:
-        raise ValueError(
-            "Use chart-long for unknown durations or audio over ten minutes"
-        )
+    recovery = "Unknown audio duration. Export a seekable WAV and retry chart-long."
+    try:
+        info = sf.info(path)
+    except (sf.SoundFileError, TypeError, ValueError) as exc:
+        raise ValueError(recovery) from exc
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise ValueError(recovery)
+    if info.frames > MAX_SONG_SECONDS * info.samplerate:
+        raise ValueError("Use chart-long for audio over ten minutes")
 
 
 def demucs_files(audio: Path, folder: Path) -> dict[str, str]:
@@ -140,7 +221,7 @@ def demucs_files(audio: Path, folder: Path) -> dict[str, str]:
     import sys
     from tempfile import TemporaryDirectory
 
-    source = decoded_digest(audio)
+    source = source_record(audio)
     identity = separator_identity()
     receipt = folder / "receipt.json"
     paths = {key: str(folder / f"{key}.wav") for key in STEMS}
@@ -148,7 +229,19 @@ def demucs_files(audio: Path, folder: Path) -> dict[str, str]:
         evidence = json.loads(receipt.read_bytes())
     except (OSError, ValueError):
         evidence = None
-    if not verified_stems(paths, evidence, source, identity):
+    hit, reason = _cache_decision(paths, evidence, source, identity)
+    if file_digest(audio) != source["file_sha256"] or (
+        hit and separator_identity() != identity
+    ):
+        raise ValueError("Input or separator changed during cache verification")
+    logger.info(
+        "Demucs cache %s: %s file=%s pcm=%s",
+        "hit" if hit else "miss",
+        reason,
+        source["file_sha256"],
+        source["pcm_sha256"],
+    )
+    if not hit:
         folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=folder) as temp:
             stage = Path(temp)
@@ -158,9 +251,12 @@ def demucs_files(audio: Path, folder: Path) -> dict[str, str]:
             )
             fresh = {key: str(stage / f"{key}.wav") for key in STEMS}
             current = separator_identity()
-            if source != decoded_digest(audio) or (identity and identity != current):
+            if source["pcm_sha256"] != decoded_digest(audio) or (
+                identity and identity != current
+            ):
                 raise ValueError("Input or separator changed during extraction")
-            meta = capture_stems(fresh, source, current or "unverified")
+            meta = capture_stems(fresh, source["pcm_sha256"], current or "unverified")
+            meta.update(source=source, source_sha256=source_binding(source))
             if sf.info(audio).frames != sf.info(fresh["guitar"]).frames:
                 raise ValueError("Separated stems have a different timeline")
             staged_receipt = stage / "receipt.json"
@@ -168,6 +264,11 @@ def demucs_files(audio: Path, folder: Path) -> dict[str, str]:
             receipt.unlink(missing_ok=True)
             for key, path in fresh.items():
                 Path(path).replace(paths[key])
+            if (
+                file_digest(audio) != source["file_sha256"]
+                or separator_identity() != current
+            ):
+                raise ValueError("Input or separator changed during publication")
             staged_receipt.replace(receipt)
     return {key: paths[key] for key in sorted(STEMS - {"backing"})}
 

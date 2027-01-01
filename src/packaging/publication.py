@@ -26,6 +26,12 @@ def publish_feedpak(
     digest = _digest(source)
     if expected_sha256 is not None and digest.hex() != expected_sha256:
         raise ValueError("FeedPak changed since review")
+    if target.is_symlink():
+        raise FileExistsError(f"Different FeedPak already exists: {target}")
+    if target.is_file():
+        if _digest(target) != digest:
+            raise FileExistsError(f"Different FeedPak already exists: {target}")
+        return target
     with NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         stage = Path(temp.name)
     try:
@@ -39,6 +45,8 @@ def publish_feedpak(
                 raise FileExistsError(
                     f"Different FeedPak already exists: {target}"
                 ) from None
+        if target.is_symlink() or _digest(target) != digest:
+            raise ValueError("FeedPak changed after publication")
         return target
     finally:
         stage.unlink(missing_ok=True)

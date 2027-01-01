@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import demucs
 import numpy as np
@@ -65,6 +66,105 @@ class TestStemCache:
         sf.write(stems["guitar"], np.zeros((frames, channels)), rate)
         with pytest.raises(ValueError):
             stem_cache.capture_stems(stems, "input", "model")
+
+
+def test_demucs_rewrap_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Share identical decoded audio only with intact file and stem evidence."""
+    source = tmp_path / "mix.wav"
+    rewrapped = tmp_path / "mix.flac"
+    samples = np.column_stack((np.arange(100), -np.arange(100))).astype(np.int16)
+    for path in (source, rewrapped):
+        sf.write(path, samples, 44100, subtype="PCM_16")
+    assert stem_cache.file_digest(source) != stem_cache.file_digest(rewrapped)
+    folder = tmp_path / "cache"
+    receipt = folder / "receipt.json"
+    calls = []
+
+    def separate(cmd: list[str], check: bool) -> None:
+        calls.append(cmd)
+        _stems(Path(cmd[-1]))
+
+    monkeypatch.setattr("subprocess.run", separate)
+    monkeypatch.setattr(stem_cache, "separator_identity", lambda: "weights")
+    caplog.set_level("INFO", logger=stem_cache.__name__)
+    for path in (source, source, rewrapped):
+        stem_cache.demucs_files(path, folder)
+    assert len(calls) == 1
+    evidence = json.loads(receipt.read_bytes())
+    assert evidence["source"]["file_sha256"] == stem_cache.file_digest(source)
+    assert evidence["source"]["pcm_sha256"] == stem_cache.decoded_digest(rewrapped)
+    assert evidence["source"]["frames"] == 100
+    assert evidence["source"]["channel_order"] == ["left", "right"]
+    assert "hit: identical file" in caplog.text
+    assert "hit: equivalent PCM" in caplog.text
+    assert stem_cache.file_digest(rewrapped) in caplog.text
+    evidence["source"]["file_sha256"] = "0" * 64
+    receipt.write_text(json.dumps(evidence))
+    stem_cache.demucs_files(rewrapped, folder)
+    assert len(calls) == 2
+    sf.write(rewrapped, samples[:, ::-1], 44100, subtype="PCM_16")
+    stem_cache.demucs_files(rewrapped, folder)
+    assert len(calls) == 3
+    assert "miss: source changed" in caplog.text
+
+
+def test_demucs_rejects_source_replacement_on_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A different container cannot replace a request during verification."""
+    audio = tmp_path / "input.wav"
+    samples = np.zeros((100, 2))
+    sf.write(audio, samples, 44100)
+    folder = tmp_path / "stems"
+    monkeypatch.setattr("subprocess.run", lambda cmd, check: _stems(Path(cmd[-1])))
+    monkeypatch.setattr(stem_cache, "separator_identity", lambda: "weights")
+    stem_cache.demucs_files(audio, folder)
+    verify = stem_cache.verified_stems
+
+    def replace(*args: Any) -> bool:
+        assert verify(*args)
+        sf.write(audio, samples, 44100, format="FLAC")
+        return True
+
+    monkeypatch.setattr(stem_cache, "verified_stems", replace)
+    with pytest.raises(ValueError, match="changed during"):
+        stem_cache.demucs_files(audio, folder)
+
+
+def test_interrupted_demucs_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed stem replacement invalidates the earlier complete receipt."""
+    audio = tmp_path / "input.wav"
+    folder = tmp_path / "cache"
+    sf.write(audio, np.zeros((100, 2)), 44100)
+    calls = []
+
+    def separate(cmd: list[str], check: bool) -> None:
+        calls.append(cmd)
+        _stems(Path(cmd[-1]))
+
+    monkeypatch.setattr("subprocess.run", separate)
+    monkeypatch.setattr(stem_cache, "separator_identity", lambda: "weights")
+    stem_cache.demucs_files(audio, folder)
+    replace = Path.replace
+
+    def interrupt(path: Path, target: str | Path) -> Path:
+        if path.name == "guitar.wav":
+            raise OSError("interrupted")
+        return replace(path, target)
+
+    (folder / "bass.wav").unlink()
+    with monkeypatch.context() as partial:
+        partial.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            stem_cache.demucs_files(audio, folder)
+    assert not (folder / "receipt.json").exists()
+    stem_cache.demucs_files(audio, folder)
+    stem_cache.demucs_files(audio, folder)
+    assert len(calls) == 3
 
 
 class TestSeparatorIdentity:

@@ -42,7 +42,7 @@ Fast Draft uses native Kong pitch detection and Viterbi without AudioFret. Demuc
 
 Key options when charting via `feedback-chart-generation chart` or `python scripts/chart_song.py`:
 
-- `--separator auto|roformer|demucs`: Stem separation backend (`auto` prefers `BS-Roformer-SW` and falls back to `htdemucs_6s`).
+- Choose `--separator auto|roformer|demucs|stem_fission|none`. The automatic choice prefers BS-Roformer-SW and falls back to `htdemucs_6s`. [Stem Fission Large](stem-fission.md) requires separate setup and only runs when selected.
 - `--lead-rhythm-sep auto|on|off`: Stereo azimuth & co-panned Lead-vs-Rhythm guitar isolation.
 - `--corroborator auto|muscriptor|yourmt3|off`: Secondary neural AMT corroborator (`auto` uses role-aware `MuScriptor-Large` LoRA when installed, with `YourMT3+` fallback).
 - `--melody-mode adaptive|instrument|vocal`: Controls vocal-to-guitar melody following (`adaptive` preserves loop-build intros, carries confident vocal phrases over stable accompaniment, and yields to active instrumental attacks).
@@ -72,6 +72,24 @@ Inside **Chart Studio** (`gui/src/ChartStudio.jsx` + `src/studio/chart_studio.py
 
 Studio keeps the random submission ID in tab storage. After a connection loss or reload, it requests the job status without retransmitting the recording. If recovery fails, check job history before starting another job. A repeated submission ID must match the same audio bytes, filename and options for the same owner. This protection operates in one local API process. A new upload starts a separate request. Use a single worker for local admission.
 
-The editor saves draft notes, anchors and available edit history in session storage. Reload in the same tab with the same owner, arrangement and unchanged package. Export the result before closing the tab. Treat browser storage as temporary.
+Reload the same tab to recover draft notes, anchors and undo/redo history.
+Use a named snapshot to return after restarting the browser or renaming the
+package. Snapshots use the current browser profile and site. Restore them
+against the same owner, package contents, arrangement, capo and tuning.
+Export important work before clearing site data or switching devices.
+
+Select 3–64 consecutive attacks, then choose **Pin and compare repeats**.
+Seek to each match and review its timing and string changes. Tick the
+repeats you want to edit. Applying the selection keeps the pitches and
+timing of each matching passage. Inspect the pulse, pickup and first full
+bar before export. Review the GP5 or MusicXML conversion report for
+shortened, omitted or shifted events.
+
+When QA is enabled, inspect `timing_sync.json` beside the chart report.
+To check an existing FeedPak with the runtime dependencies installed, run
+`python -m src.pipeline.timing_sync chart.feedpak --output timing.json`.
+Add `--join 120` to inspect a cut two minutes into the packaged audio.
+Listen to the flagged passages before moving notes. The check leaves
+the chart untouched, and inconclusive passages still need review.
 
 See [Frontier review](frontier-review.md) for session and API choices, the JSON format and the review command. For the experimental bass attack refinement, set `RS_BASS_REATTACK_REFINEMENT=1` in the charting environment. Compare isolated repicks and ringing notes before adopting the result. The setting participates in long-recording cache identity.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,29 @@ class TestSSE:
         assert replayed["id"] == "2"
         assert replayed["event"] == "step_2"
         assert "0.6" in replayed["data"]
+        await gen.aclose()
+
+        monkeypatch.setattr(server, "MAX_JOB_EVENTS", 2)
+        await server.emit_progress(job_id, "step_3", {"progress": 0.7})
+        for cursor in ("0", "99", "9" * 5000):
+            response = await server.progress_stream(job_id, "local-user", cursor)
+            events = response.body_iterator
+            snapshot = await asyncio.wait_for(anext(events), 1)
+            assert snapshot["event"] == "snapshot"
+            assert snapshot["id"] == "3"
+            await events.aclose()
+
+        monkeypatch.setattr(server, "MAX_JOB_EVENTS", 10)
+        response = await server.progress_stream(job_id, "local-user", "1")
+        events = response.body_iterator
+        assert (await anext(events))["id"] == "2"
+        await server.emit_progress(job_id, "step_4", {})
+        assert (await anext(events))["id"] == "3"
+        assert (await anext(events))["id"] == "4"
+        await server.emit_progress(job_id, "step_5", {})
+        assert (await anext(events))["id"] == "5"
+        await events.aclose()
+        assert job_id not in server.subscribers
 
     @pytest.mark.asyncio
     async def test_emit_progress_stores_event_history_and_replays(

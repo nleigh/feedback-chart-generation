@@ -10,7 +10,7 @@ import pytest
 import soundfile as sf
 
 from src.cli import main
-from src.training.corpus_schema import CorpusManifest, CorpusNote
+from src.training.corpus_schema import CorpusManifest, CorpusNote, sha256
 from src.training.open_corpus_builder import _clamp_tail_roundoff
 
 
@@ -117,11 +117,11 @@ def test_lazy_corpus_windows_mask_rhythm(prepared_corpus: Path, tmp_path: Path) 
     ]
     annotation = tmp_path / "labels.json"
     annotation.write_text(json.dumps(payload), encoding="utf-8")
-    dataset = LazyGuitarStemChunkDataset(
-        [song.model_copy(update={"annotations": annotation})],
-        window_sec=1,
-        hop_sec=0.5,
-    )
+    changed = song.model_copy(update={"annotations": annotation})
+    with pytest.raises(ValueError, match="Changed training annotations"):
+        LazyGuitarStemChunkDataset([changed], window_sec=1, hop_sec=0.5)
+    admitted = changed.model_copy(update={"annotation_sha256": sha256(annotation)})
+    dataset = LazyGuitarStemChunkDataset([admitted], window_sec=1, hop_sec=0.5)
     sample = dataset[0]
     onset_frame = round(lead["start"] * 100)
     assert sample["waveform"].shape == (16000,)

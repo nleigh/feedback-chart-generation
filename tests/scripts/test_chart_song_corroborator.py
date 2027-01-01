@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import soundfile as sf
 
+from src.utils.hashing import file_sha256
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -110,9 +112,7 @@ class TestSymmetricMuscriptorCorroboration:
         self, tmp_path: Path
     ) -> None:
         import json
-
         import pretty_midi
-
         from src.pipeline.song_workflow import extract_secondary_corroborated_events
 
         cache_root = tmp_path / "tart_run_tart"
@@ -128,16 +128,49 @@ class TestSymmetricMuscriptorCorroboration:
         )
         pm.instruments.append(inst)
         pm.write(str(run_dir / "tart.mid"))
+        identity = dict(
+            contract="tart-tab-cache-v1",
+            audiofret_detector="kong",
+            external_midi=None,
+            audio={"sha256": "a" * 64},
+        )
         (cache_root / "verified-cache.json").write_text(
-            json.dumps({"directory": run_dir.name}), encoding="utf-8"
+            json.dumps(
+                {
+                    "directory": run_dir.name,
+                    "identity": identity,
+                    "files": {"tart.mid": file_sha256(run_dir / "tart.mid")},
+                }
+            ),
+            encoding="utf-8",
         )
 
         events, meta = extract_secondary_corroborated_events(
-            [(0.5, 0.1, 60, 0.8)], work_dir=tmp_path
+            [(0.5, 0.1, 60, 0.8)], work_dir=tmp_path, kong_cache_identity=identity
         )
         assert events == [(1.25, 64), (1.5, 67)]
         assert meta["backend"] == "kong_stage1_midi"
         assert meta["note_count"] == 2
+        for other in (None, dict(identity, audio={"sha256": "b" * 64})):
+            assert (
+                extract_secondary_corroborated_events(
+                    [], work_dir=tmp_path, kong_cache_identity=other
+                )[0]
+                is None
+            )
+        inst.notes[0].pitch = 65
+        pm.write(str(run_dir / "tart.mid"))
+        pm.write(str(tmp_path / "kong_stage1_corroboration.mid"))
+        explicit, _ = extract_secondary_corroborated_events(
+            [], kong_midi_path=tmp_path / "kong_stage1_corroboration.mid"
+        )
+        assert explicit == [(1.25, 65), (1.5, 67)]
+        assert (
+            extract_secondary_corroborated_events(
+                [], work_dir=tmp_path, kong_cache_identity=identity
+            )[0]
+            is None
+        )
 
     def test_extract_secondary_corroborated_events_falls_back_to_aux_cands(
         self, tmp_path: Path
@@ -212,13 +245,20 @@ class TestSymmetricMuscriptorCorroboration:
 
         with (
             patch.object(ingest, "ensure_phase_a_work_dir_identity", return_value=None),
+            patch.object(
+                ingest, "check_phase_a_vram_preflight", return_value={"ok": True}
+            ),
             patch.object(sw, "CrossProcessGPULock", return_value=MagicMock()),
             patch.object(
                 pitch_backends,
                 "transcribe_guitar_corroboration",
                 return_value=(
                     [{"t": 0.25, "d": 0.03, "midi": 64}],
-                    {"backend": "muscriptor_lora", "midi_path": str(ms_midi)},
+                    {
+                        "backend": "muscriptor_lora",
+                        "midi_path": str(ms_midi),
+                        "midi_sha256": file_sha256(ms_midi),
+                    },
                 ),
             ),
             patch.object(transcription.subprocess, "run", return_value=fake_proc),

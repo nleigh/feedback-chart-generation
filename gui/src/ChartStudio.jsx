@@ -1,17 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { draftKey, saveDraft, recoverDraft } from './draftStore';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { draftKey, saveDraft, openTabDraft } from './draftStore';
+import { snapshotScope } from './snapshotStore';
+import DraftSnapshots from './components/DraftSnapshots';
 import InteractiveTabCanvas from './components/InteractiveTabCanvas';
-
-const STRING_SHORT = ['E2', 'A2', 'D3', 'G3', 'B3', 'e4'];
+import ConversionReport from './components/ConversionReport';
+import PulseEditor from './components/PulseEditor';
+import RepeatVoicing from './components/RepeatVoicing';
+import { failureMessage, pushUndoSnapshot, stringLabel } from './utils/studioHelpers';
 
 export default function ChartStudio({ apiBase, authHeaders, active = true }) {
   const drafts = useRef(new Map());
-  const exportedNotes = useRef(new WeakSet());
+  const exportedRevisions = useRef(new WeakSet());
+  const [revision, setRevision] = useState({ source: true });
+  const [recoveryWarning, setRecoveryWarning] = useState('');
+  const activeRevision = useRef(null);
+  useLayoutEffect(() => {
+    activeRevision.current = revision;
+    return () => { activeRevision.current = null; };
+  }, [revision]);
   const [charts, setCharts] = useState([]);
   const [selectedChartId, setSelectedChartId] = useState('');
   const [selectedArrangementId, setSelectedArrangementId] = useState('');
   const [ddLevel, setDdLevel] = useState(5);
   const [chart, setChart] = useState(null);
+  const [pulseChoice, setPulseChoice] = useState(null);
+  const beats = chart?.pulse?.choices?.[pulseChoice] ?? chart?.beats;
   const [notes, setNotes] = useState([]);
   const [anchors, setAnchors] = useState([]);
   const [undoStack, setUndoStack] = useState([]);
@@ -76,19 +89,21 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
 
   useEffect(() => {
     if (!chart) return;
-    const key = JSON.stringify([chart.chart_id, selectedArrangementId]);
+    const key = chart.recoveryKey ?? JSON.stringify([chart.chart_id, selectedArrangementId]);
     if (undoStack.length || redoStack.length) {
-      drafts.current.set(key, { chart, notes, anchors, undoStack, redoStack });
-      saveDraft(chart.recoveryKey, exportedNotes.current.has(notes) ? null : {notes, anchors});
+      const draft = { chart, notes, anchors, pulseChoice, locks: [], editHistory: [], revision, undoStack, redoStack };
+      drafts.current.set(key, draft);
+      const saved = exportedRevisions.current.has(revision);
+      setRecoveryWarning(chart.tabWarning || saveDraft(chart.recoveryKey, saved ? null : draft));
     } else {
       drafts.current.delete(key);
-      saveDraft(chart.recoveryKey, null);
+      setRecoveryWarning(chart.tabWarning || '');
     }
-  }, [chart, selectedArrangementId, notes, anchors, undoStack, redoStack]);
+  }, [chart, selectedArrangementId, notes, anchors, pulseChoice, revision, undoStack, redoStack]);
 
   useEffect(() => {
     const warn = (event) => {
-      if (![...drafts.current.values()].some((d) => d.undoStack.length && !exportedNotes.current.has(d.notes))) return;
+      if (![...drafts.current.values()].some((d) => !d.revision.source && !exportedRevisions.current.has(d.revision))) return;
       event.preventDefault();
       event.returnValue = true;
     };
@@ -106,23 +121,29 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
       setQaPlan(null);
       setPropagatedWindows([]);
       try {
+        const headers = authHeaders();
         const qs = arrId ? `?arrangement_id=${encodeURIComponent(arrId)}` : '';
         const res = await fetch(`${apiBase}/api/studio/charts/${chartId}${qs}`, {
-          headers: authHeaders(),
+          headers,
         });
         if (!res.ok) throw new Error(`Failed to load chart (HTTP ${res.status})`);
         const data = await res.json();
         if (generation !== loadGeneration.current) return;
         const arrangement = data.arrangement_id || 'lead';
-        data.recoveryKey = await draftKey(apiBase, authHeaders(), data, arrangement);
+        data.recoveryKey = await draftKey(apiBase, headers, data, arrangement);
+        data.snapshotScope = await snapshotScope(apiBase, headers, data);
         if (generation !== loadGeneration.current) return;
-        const activeDraft = drafts.current.get(JSON.stringify([chartId, arrangement]));
-        const draft = activeDraft ?? recoverDraft(data.recoveryKey, data);
-        const base = (c) => JSON.stringify([c.source_sha256, c.notes, c.anchors, c.beats, c.open_midi, c.capo]);
+        const activeDraft = drafts.current.get(data.recoveryKey ?? JSON.stringify([chartId, arrangement]));
+        const recovery = activeDraft ? { draft: activeDraft } : openTabDraft(data.recoveryKey, data);
+        data.tabWarning = recovery.warning;
+        const draft = recovery.draft;
+        const base = (c) => JSON.stringify([c.source_sha256, c.notes, c.anchors, c.beats, c.meter_map, c.open_midi, c.capo]);
         if (draft && base(draft.chart) !== base(data)) {
           throw new Error('The source has changed. Reload to discard the local draft.');
         }
         setChart(draft?.chart ?? data);
+        setRevision(draft?.revision ?? { source: true });
+        setPulseChoice(draft?.pulseChoice ?? null);
         setSelectedArrangementId(arrangement);
         setDdLevel(5);
         setNotes(draft?.notes ?? data.notes ?? []);
@@ -137,7 +158,7 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
         const defaultStem =
           data.stems?.find((s) => s.default)?.id || data.stems?.[0]?.id || 'guitar';
         setActiveStem(defaultStem);
-        setStatusMsg(!activeDraft && draft ? "Recovered draft from this tab. Undo to restore the original." : `Loaded "${data.artist} — ${data.title}" (${data.notes?.length || 0} notes)`);
+        setStatusMsg(!activeDraft && draft ? "Recovered the draft and available undo and redo steps from this tab." : `Loaded "${data.artist} — ${data.title}" (${data.notes?.length || 0} notes)`);
       } catch (err) {
         if (generation === loadGeneration.current) {
           setChart(null);
@@ -281,10 +302,10 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
   }, [notes]);
 
   const displayedNotes = useMemo(() => {
-    if (notes !== chart?.notes || ddLevel >= 5 || !chart?.levels?.length) return notes;
+    if (pulseChoice || notes !== chart?.notes || ddLevel >= 5 || !chart?.levels?.length) return notes;
     const tier = chart.levels.find((l) => Number(l.level) === Number(ddLevel));
     return tier?.notes || notes;
-  }, [ddLevel, chart, notes]);
+  }, [ddLevel, chart, notes, pulseChoice]);
 
   const downloadTextBlob = (content, filename, mimeType = 'application/xml') => {
     if (!content) return;
@@ -297,6 +318,18 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
     URL.revokeObjectURL(url);
   };
 
+  const snapshot = { notes, anchors, pulseChoice, locks: [], editHistory: [], revision };
+
+  const beginChange = () => {
+    setUndoStack((prev) => pushUndoSnapshot(prev, snapshot));
+    setRedoStack([]);
+    setRevision({});
+    setDdLevel(5);
+    setExportResult(null);
+    setQaPlan(null);
+    setErrorMsg('');
+  };
+
   const runEdit = async (action, extra = {}) => {
     if (!chart) return;
     setBusy(true);
@@ -305,11 +338,13 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
       const payload = {
         action,
         notes,
+        source_sha256: chart.source_sha256,
+        arrangement_id: selectedArrangementId,
         open_midi: chart.open_midi,
         note_ids: Array.from(selectedNoteIds),
         region_start: region ? region.start : null,
         region_end: region ? region.end : null,
-        similarity_threshold: similarityThreshold,
+        similarity_threshold: action === 'repeat_voicing' ? undefined : similarityThreshold,
         ...extra,
       };
       const res = await fetch(`${apiBase}/api/studio/charts/${chart.chart_id}/edit`, {
@@ -317,19 +352,17 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`Edit "${action}" failed (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(await failureMessage(res, `Edit "${action}" failed (HTTP ${res.status})`));
       const data = await res.json();
+      if (activeRevision.current !== revision) return;
+      if (action === 'repeat_voicing' && data.summary?.preview) return data.summary;
       if (data.summary?.blocked_reason) {
         setStatusMsg(data.summary.blocked_reason);
         return;
       }
-      setExportResult(null);
-      setDdLevel(5);
-      setUndoStack((prev) => [...prev.slice(-24), { notes, anchors }]);
-      setRedoStack([]);
+      beginChange();
       setNotes(data.notes || []);
       setAnchors(data.anchors || []);
-      setQaPlan(null);
       if (action === 'remove_notes') {
         setSelectedNoteIds(new Set());
       }
@@ -347,27 +380,42 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
     }
   };
 
+  const restore = (state) => {
+    setExportResult(null);
+    setNotes(state.notes);
+    setAnchors(state.anchors);
+    setPulseChoice(state.pulseChoice ?? null);
+    setRevision(state.revision ?? {});
+    setQaPlan(null);
+    setErrorMsg('');
+    setSelectedNoteIds(new Set());
+    setPropagatedWindows([]);
+    setDdLevel(5);
+  };
+
   const handleUndo = () => {
     if (!undoStack.length) return;
     const prev = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [...r, { notes, anchors }]);
+    setRedoStack((r) => [...r, snapshot]);
     setUndoStack((u) => u.slice(0, -1));
-    setExportResult(null);
-    setNotes(prev.notes);
-    setAnchors(prev.anchors);
-    setQaPlan(null);
+    restore(prev);
     setStatusMsg('Undid last studio edit');
+  };
+
+  const restoreSnapshot = (draft) => {
+    if (activeRevision.current !== revision) throw Error('Draft changed. Restore again to confirm.');
+    beginChange();
+    restore(draft);
+    setRegion(null);
+    setStatusMsg('Restored a saved snapshot as one edit.');
   };
 
   const handleRedo = () => {
     if (!redoStack.length) return;
     const next = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [...u, { notes, anchors }]);
+    setUndoStack((u) => [...u, snapshot]);
     setRedoStack((r) => r.slice(0, -1));
-    setExportResult(null);
-    setNotes(next.notes);
-    setAnchors(next.anchors);
-    setQaPlan(null);
+    restore(next);
     setStatusMsg('Redid studio edit');
   };
 
@@ -382,7 +430,8 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
         body: JSON.stringify({
           notes,
           source_sha256: chart.source_sha256,
-          beats: chart.beats || [],
+          beats: beats ?? [],
+          pulse_choice: pulseChoice,
           title: chart.title,
           artist: chart.artist,
           arrangement_id: selectedArrangementId || chart.arrangement_id || 'lead',
@@ -395,10 +444,14 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
           qa_mode: qaMode,
         }),
       });
-      if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(await failureMessage(res, `Export failed (HTTP ${res.status})`));
       const data = await res.json();
-      exportedNotes.current.add(notes);
-      saveDraft(chart.recoveryKey, null);
+      if (activeRevision.current !== revision) return;
+      if (data?.validated !== true || !data.chart_id || !data.filename) {
+        throw new Error('Studio could not confirm a validated export. Your draft is still available.');
+      }
+      exportedRevisions.current.add(revision);
+      setRecoveryWarning(chart.tabWarning || saveDraft(chart.recoveryKey, null));
       setExportResult(data);
       if (data.sync_error) setErrorMsg(data.sync_error);
       setStatusMsg(
@@ -437,9 +490,15 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
     }
   };
 
-  const isPreviewTier = notes === chart?.notes && ddLevel < 5 && Boolean(chart?.levels?.length);
+  const isPreviewTier = !pulseChoice && notes === chart?.notes && ddLevel < 5 && Boolean(chart?.levels?.length);
   const hasSelection = !isPreviewTier && (selectedNoteIds.size > 0 || Boolean(region));
   const maxScroll = Math.max(0, (chart?.duration || 60) - windowSpan);
+
+  const inspectTime = (time, leadIn = 1) => {
+    if (region && (time < region.start || time >= region.end)) setLoopRegion(false);
+    handleSeek(time);
+    setWindowStart(Math.max(0, Math.min(maxScroll, time - leadIn)));
+  };
 
   return (
     <main className="main-content" data-testid="chart-studio-view">
@@ -485,6 +544,7 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
           </div>
         </div>
 
+        {recoveryWarning && <div role="alert">{recoveryWarning}</div>}
         {errorMsg && (
           <div style={{ background: 'rgba(255,0,85,0.15)', border: '1px solid #ff0055', borderRadius: '8px', padding: '10px 14px', color: '#ffb3c6' }}>
             {errorMsg}
@@ -544,10 +604,10 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                   </select>
                 </label>
               )}
-              {notes !== chart.notes && (
+              {!revision.source && (
                 <span role="status">{exportResult ? 'Exported' : 'Local draft · Export to save'} · Full difficulty only</span>
               )}
-              {notes === chart.notes && (chart.levels || []).length > 0 && (
+              {!pulseChoice && notes === chart.notes && (chart.levels || []).length > 0 && (
                 <label style={{ fontSize: '0.82rem', color: '#a0a0c0' }}>
                   DD Tier:{' '}
                   <select
@@ -607,6 +667,37 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
               </div>
             </div>
 
+            <DraftSnapshots key={chart.recoveryKey} chart={chart} state={snapshot} busy={busy}
+              apiBase={apiBase} authHeaders={authHeaders} onRestore={restoreSnapshot} />
+            {active && chart.pulse?.choices && (chart.pulse.locked || chart.pulse.choices.original) && (
+              <PulseEditor key={JSON.stringify([chart.chart_id, selectedArrangementId, chart.source_sha256])}
+                chart={chart} change={pulseChoice} audioRef={audioRef} clipOffset={0}
+                busy={busy} playbackRate={playbackRate} windowStart={windowStart}
+                onChange={choice => {
+                  beginChange();
+                  setPulseChoice(choice);
+                  setStatusMsg('Pulse updated for this part. Export to save the grid.');
+                }}
+                onLoop={passage => {
+                  setRegion(passage);
+                  setSelectedNoteIds(new Set());
+                  setLoopRegion(true);
+                  handleSeek(passage.start);
+                  setWindowStart(Math.min(maxScroll, passage.start));
+                }}
+                onSeek={time => inspectTime(time, 0)}
+              />
+            )}
+            {!pulseChoice && chart.meter_map?.time_signature_events?.length > 0 && (
+              <div role="group" aria-label="Time signatures" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {chart.meter_map.time_signature_events.map(event => (
+                  <button key={event.time} type="button" className="btn-tab" onClick={() => inspectTime(event.time)}>
+                    Bar {event.measure} · {event.numerator}/{event.denominator}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {(chart.sections || []).length > 1 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', fontSize: '0.78rem' }}>
                 <span style={{ color: '#a0a0c0' }}>Sections:</span>
@@ -638,7 +729,8 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
 
             <InteractiveTabCanvas
               notes={displayedNotes}
-              beats={chart.beats || []}
+              openMidi={chart.open_midi}
+              beats={beats || []}
               anchors={anchors}
               duration={chart.duration || 60}
               currentTime={currentTime}
@@ -745,7 +837,7 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                               runEdit('change_string_fret', { target_string: s, target_fret: f })
                             }
                           >
-                            {STRING_SHORT[s]} f{f}
+                            {stringLabel(s, chart.open_midi)} f{f}
                           </button>
                         );
                       })}
@@ -802,6 +894,8 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                     🔄 Propagate Loop Template
                   </button>
                 </div>
+                <RepeatVoicing revision={revision} region={region} selection={selectedNoteIds}
+                  disabled={!hasSelection || busy} runEdit={runEdit} onSeek={inspectTime} />
               </div>
 
               <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '10px', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -847,8 +941,8 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                       style={{ background: '#121220', color: '#fff', border: '1px solid rgba(255,255,255,0.16)', borderRadius: '6px', padding: '4px 8px' }}
                     >
                       <option value="none">None (ML + DSP only)</option>
-                      <option value="local">Local AI (Gemma 4 + Qwen3.8)</option>
-                      <option value="frontier">Frontier AI API</option>
+                      <option value="local">Local QA plan</option>
+                      <option value="frontier">Frontier review plan</option>
                       <option value="both">Both (Local + Frontier)</option>
                     </select>
                   </label>
@@ -903,10 +997,9 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                           <ul>
                             {qaPlan.grip_flags.map((grip) => (
                               <li key={grip.time}>
-                                <button type="button" className="btn-tab" onClick={() => {
-                                  setWindowStart(Math.max(0, grip.time - 1));
-                                  handleSeek(grip.time);
-                                }}>{grip.time.toFixed(3)} s</button>{' '}
+                                <button type="button" className="btn-tab" onClick={() => inspectTime(grip.time)}>
+                                  {grip.time.toFixed(3)} s
+                                </button>{' '}
                                 {grip.duplicate_strings ? 'Same-string overlap' : `${grip.span}-fret span`}
                                 {grip.carried_count > 0 ? ` · ${grip.carried_count} already ringing` : ''}
                                 {grip.compact_assignments > 0 ? ' · Compact voicing available' : ''}
@@ -917,6 +1010,9 @@ export default function ChartStudio({ apiBase, authHeaders, active = true }) {
                       </details>
                     )}
                   </div>
+                )}
+                {exportResult?.musicxml && (
+                  <ConversionReport format="MusicXML" report={exportResult.musicxml_report?.interchange} />
                 )}
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
                   <button type="button" className="btn-tab active" disabled={busy || !notes.length} onClick={handleExport}>

@@ -4,14 +4,8 @@ import json
 import os
 from typing import Any
 
-import yaml
-
 from src.models.feedpak_manifest import FeedPakManifest
-
-
-class _NoAliasSafeDumper(yaml.SafeDumper):
-    def ignore_aliases(self, data: Any) -> bool:
-        return True
+from src.packaging.feedpak_writer import dump_feedpak_yaml
 
 
 def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
@@ -120,13 +114,7 @@ def build_manifest(metadata: dict[str, Any], fmt: str = "yaml") -> str:
     if fmt.lower() == "json":
         return json.dumps(manifest_data, indent=2)
 
-    return yaml.dump(
-        manifest_data,
-        Dumper=_NoAliasSafeDumper,
-        default_flow_style=False,
-        sort_keys=False,
-        allow_unicode=True,
-    )
+    return dump_feedpak_yaml(manifest_data)
 
 
 def build_manifest_json(metadata: dict[str, Any]) -> str:

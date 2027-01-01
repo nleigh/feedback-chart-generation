@@ -31,6 +31,10 @@ class DummyRunner:
         """Return retained operation count."""
         return len(self.operations)
 
+    def is_active(self, job_id: str) -> bool:
+        """Return whether this fixture retained an operation."""
+        return job_id in self.operations
+
     def cancel(self, job_id: str) -> bool:
         """Remove an operation if present."""
         return self.operations.pop(job_id, None) is not None
@@ -254,9 +258,10 @@ class TestServer:
 
         monkeypatch.setattr(server, "_resolve_crnn_checkpoint", forbidden)
         qa = {"status": "pending_review", "completed": False}
+        _, package = write_demo(server.OUTPUT_ROOT / job_id)
         operation = AsyncMock(
             return_value={
-                "feedpak": "fixture.feedpak",
+                "feedpak": str(package),
                 "qa_completion": qa,
                 "separator": "bs_roformer",
                 "stage1_backend": "tart",
@@ -604,6 +609,14 @@ async def test_recover_upload_without_duplicate_job(
             submission_id=key,
         )
 
+    job_id = server._identity("owner-a", key)[:32]
+    other = JobStore(server.job_store.root)
+    with other.submission(job_id) as reserved:
+        assert reserved and server._staging_protected(server.STAGING_ROOT / job_id)
+        with pytest.raises(HTTPException) as duplicate:
+            await send(b"other")
+        assert duplicate.value.status_code == 409
+        assert not isolated_server.operations
     accepted = await send(b"song")
     replay = await send(b"song")
     assert accepted["job_id"] == replay["job_id"]
@@ -634,3 +647,48 @@ async def test_portable_upload_name_spotlight_and_invalid_job(
     with pytest.raises(HTTPException) as exc:
         server._get_owned_job("invalid", "owner-a")
     assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_cancel_delayed_and_active_upload(
+    isolated_server: DummyRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop pending submissions by owner and ID without racing a delayed upload."""
+    monkeypatch.setattr(server, "cancelled_uploads", {})
+    key = "b" * 32
+
+    async def upload(owner: str) -> dict[str, str]:
+        return await server.process_file(
+            UploadFile(filename="song.wav", file=BytesIO(b"input")),
+            owner,
+            submission_id=key,
+        )
+
+    with pytest.raises(HTTPException) as invalid:
+        await server.cancel_submission("bad", "owner")
+    assert invalid.value.status_code == 422
+    assert await server.cancel_submission(key, "one") == {"status": "CANCELLED"}
+    with pytest.raises(HTTPException, match="cancelled"):
+        await upload("one")
+    accepted = await upload("two")
+    assert await server.cancel_submission(key, "two") == {
+        "job_id": accepted["job_id"],
+        "status": "CANCELLED",
+    }
+    assert not isolated_server.operations
+    save = server._save_upload
+
+    async def cancel_during_upload(file: UploadFile, destination: Path | None) -> str:
+        assert destination is not None
+        digest = await save(file, destination)
+        assert destination.read_bytes() == b"input"
+        assert await server.cancel_submission(key, "three") == {"status": "CANCELLED"}
+        return digest
+
+    monkeypatch.setattr(server, "_save_upload", cancel_during_upload)
+    with pytest.raises(HTTPException, match="cancelled"):
+        await upload("three")
+    job_id = server._identity("three", key)[:32]
+    assert server.job_store.get(job_id) is None
+    assert not (server.STAGING_ROOT / job_id / "song.wav").exists()
+    assert job_id not in server.pending_uploads and not isolated_server.operations

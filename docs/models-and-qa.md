@@ -12,7 +12,16 @@ When specialist checkpoints are present under `MODELS_DIR` (see `feedback-chart-
 4. **Role-Aware Corroboration**: `MuScriptor-Large v3_1200` LoRA (`muscriptor-finetuned/v3_1200/model.safetensors`, Program `29` on centered/unison stems, Programs `26+29` on stereo-isolated stems), with `YourMT3+` (`src/ml/yourmt3_transcriber.py`) fallback.
 5. **DSP & Viterbi Fretboard Refinement**: `src/ml/lead_tab_refiner.py` + zero-VRAM `NeuralGuitarTechniqueHead` (`tart-finetuned/technique_head.json`) for hammer-ons, pull-offs, slides, bends, palm mutes, and monophonic vibrato merging.
 
-All cached TART and corroborator artifacts verify SHA-256 digests of input audio, model weights, and parameters (`chart_report.json`) before reuse.
+For an alternative bass, drum and vocal separation, configure the optional
+[Stem Fission Large worker](stem-fission.md). Guitar still comes from the
+six-stem separator. The automatic selection does not invoke the worker.
+
+Before reusing a cached run, compare the recording, decoded samples,
+checkpoint and configuration digests, the runtime version and each output
+digest. For a verified MuScriptor run with uvx, set `MUSCRIPTOR_UVX_VERSION`
+to the exact installed release in `X.Y.Z` form. An identical corroborator
+MIDI file establishes only that one intermediate result. Compare the final
+expanded chart events separately.
 
 ## Legacy CRNN Contract (`src/models/crnn_contract.py`)
 

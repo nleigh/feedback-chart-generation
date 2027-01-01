@@ -145,11 +145,16 @@ def inspect_preset(
         separator = "bs_roformer" if available["bs_roformer"] else "htdemucs_6s"
     else:
         separator = config.separator
-    if separator == "bs_roformer":
+    if separator in {"bs_roformer", "stem_fission"}:
         missing.extend(separator_problems(root))
+    if separator == "stem_fission":
+        from src.audio.stem_fission_runner import preflight_problems
+
+        missing.extend(preflight_problems())
     components = (
         config.ingestor,
         separator,
+        *(("bs_roformer",) if separator == "stem_fission" else ()),
         pitch_backend,
         config.corroborator or "auto",
         config.fret_decoder,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import multiprocessing
+import os
 import zipfile
 import subprocess
 import sys
@@ -9,7 +11,61 @@ from unittest.mock import patch
 import pytest
 from tests.package_fixtures import write_package
 
+from src.packaging import publication
 from src.packaging.zipper import atomic_zip_archive, create_feedpak
+
+
+def _exit_during_delivery(source: Path, target: Path, published: bool) -> None:
+    def partial_copy(src: Path, stage: Path) -> None:
+        stage.write_bytes(src.read_bytes()[:4])
+        os._exit(71)
+
+    publish = publication.publish_new
+
+    def exit_after_publish(stage: Path, destination: Path) -> None:
+        publish(stage, destination)
+        os._exit(72)
+
+    if published:
+        with patch.object(publication, "publish_new", exit_after_publish):
+            publication.publish_feedpak(source, target)
+    else:
+        with patch.object(publication.shutil, "copyfile", partial_copy):
+            publication.publish_feedpak(source, target)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_delivery_recovers_after_abrupt_worker_exit(
+    tmp_path: Path, published: bool
+) -> None:
+    """Retry both sides of publication without exposing a partial or replacing a copy."""
+    source = tmp_path / "trial.feedpak"
+    source.write_bytes(b"verified fixture")
+    library = tmp_path / "library"
+    library.mkdir()
+    target = library / source.name
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_exit_during_delivery, args=(source, target, published)
+    )
+    worker.start()
+    worker.join(timeout=30)
+    if worker.is_alive():
+        worker.terminate()
+        worker.join(timeout=10)
+    assert worker.exitcode == (72 if published else 71)
+    assert target.exists() == published
+    if not published:
+        assert any(path.read_bytes() == b"veri" for path in library.iterdir())
+    else:
+        assert target.read_bytes() == source.read_bytes()
+    inode = target.stat().st_ino if published else None
+    for _ in range(2):
+        assert publication.publish_feedpak(source, target) == target
+        assert list(library.glob("*.feedpak")) == [target]
+        assert target.read_bytes() == source.read_bytes()
+        if inode is not None:
+            assert target.stat().st_ino == inode
+        inode = target.stat().st_ino
 
 
 class TestAtomicPublication:

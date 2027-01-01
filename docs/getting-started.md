@@ -2,6 +2,11 @@
 
 ## Downloads
 
+For the default separation workflow, use the model inventory below.
+For optional bass, drum and vocal estimates, follow the
+[Stem Fission Large setup](stem-fission.md) in a separate environment.
+The CPU demo and Studio editor need neither separator.
+
 - Install **uv** for Python and package management. On Windows, run `winget install --id astral-sh.uv --exact`, then reopen PowerShell. [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
 - Install **FFmpeg** for audio workflows. On Windows, download a build linked by FFmpeg, extract it, and add its `bin` directory to `PATH`. Check that both `ffmpeg -version` and `ffprobe -version` work. [FFmpeg downloads](https://ffmpeg.org/download.html)
 - Install **Node.js with npm** to build Chart Studio. Use Node.js 24.15+ LTS or 22.22.2+ on the Node.js 22 line. [Node.js downloads](https://nodejs.org/en/download)

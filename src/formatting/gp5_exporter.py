@@ -11,15 +11,18 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from src.ml.tab_note_utils import (
+from src.formatting.interchange_techniques import slide_destinations
+from src.models.chord_events import flatten_chord_notes
+from src.models.gp5_report import validate_gp5_report
+from src.models.note_events import (
     STANDARD_OPEN_MIDI,
     note_dur,
     note_fret,
     note_string,
     note_time,
 )
-from src.models.chord_events import flatten_chord_notes
 from src.models.technique_flags import expanded_techniques
+from src.utils.hashing import file_sha256
 
 _INVISIBLE_RE = re.compile(
     r"[\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u2064\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
@@ -43,7 +46,33 @@ def cp1252_safe(text: str) -> str:
     return "".join(out)
 
 
-def _read_gp5_events(track: Any) -> list[tuple[int, int, int, int]]:
+def _bend_points(note: dict[str, Any]) -> list[tuple[int, int]]:
+    """Keep curves exactly representable in twelfths of a beat and quarter tones."""
+    curve = note.get("bend_points") or note.get("bnv")
+    duration = note_dur(note)
+    if not curve or duration <= 0:
+        return []
+    origin = note_time(note) if note.get("bend_points") else 0.0
+    points: list[tuple[int, int]] = []
+    for point in curve:
+        position = (float(point["t"]) - origin) * 12 / duration
+        height = 2 * float(point["v"])
+        if (
+            not math.isclose(position, round(position), abs_tol=1e-7)
+            or height != round(height)
+            or not 0 <= height <= 12
+            or (points and round(position) <= points[-1][0])
+        ):
+            return []
+        points.append((round(position), round(height)))
+    if points[0] != (0, 0) or points[-1][0] != 12 or not any(v for _, v in points):
+        return []
+    return points
+
+
+def _read_gp5_events(
+    track: Any, details: dict[tuple[int, int], dict[str, Any]]
+) -> list[tuple[int, int, int, int]]:
     """Reconstruct each string's attack, end and pitch from parsed GP5 beats."""
     gp = importlib.import_module("guitarpro.models")
     events: list[tuple[int, int, int, int]] = []
@@ -65,11 +94,98 @@ def _read_gp5_events(track: Any) -> list[tuple[int, int, int, int]]:
                     if release != cursor or prior_pitch != pitch:
                         raise ValueError("Broken GP5 tie")
                     events[index] = (string, start, end, pitch)
+                    details[string, start]["ties"] += 1
                 elif note.type == gp.NoteType.normal:
+                    details[string, cursor] = dict(ties=0, effect=note.effect)
                     previous[string] = len(events)
                     events.append((string, cursor, end, pitch))
             cursor = end
     return sorted(events)
+
+
+def _part_report(
+    track: Any,
+    notes: list[dict[str, Any]],
+    placements: dict[int, tuple[int, int, int]],
+    reference: list[tuple[int, int, int, int]],
+    origin: float,
+    tempo: int,
+) -> dict[str, Any]:
+    """Compare expanded source events with the reopened GP5 playback timeline."""
+    details: dict[tuple[int, int], dict[str, Any]] = {}
+    actual = _read_gp5_events(track, details)
+    if actual != reference:
+        raise ValueError(
+            f"GP5 track {track.number} changed attacks, tuning or tied releases"
+        )
+    sounded = {(string, start): (end, pitch) for string, start, end, pitch in actual}
+    changes = []
+    for index, note in enumerate(notes):
+        onset = note_time(note)
+        release = onset + note_dur(note)
+        techniques = set(expanded_techniques(note))
+        row: dict[str, Any] = dict(
+            event=index + 1,
+            string=note_string(note),
+            fret=note_fret(note),
+            attack_s=onset,
+            release_s=release,
+        )
+        if index not in placements:
+            reason = (
+                "string_out_of_range"
+                if not 0 <= note_string(note) < len(track.strings)
+                else "attack_overflow"
+            )
+            changes.append(dict(row, dropped=reason, omitted=sorted(techniques)))
+            continue
+        string, start, intended_end = placements[index]
+        end, pitch = sounded[string, start]
+        info = details[string, start]
+        effect = info["effect"]
+        if effect.hammer:
+            techniques.difference_update(("hammer_on", "pull_off"))
+        if effect.vibrato:
+            techniques.discard("vibrato")
+        if effect.palmMute:
+            techniques.discard("palm_mute")
+        if effect.slides:
+            techniques.discard("slide")
+        if effect.bend:
+            if [(p.position, p.value) for p in effect.bend.points] != _bend_points(
+                note
+            ):
+                raise ValueError("GP5 bend changed during readback")
+            techniques.discard("bend")
+        attack_ms = round(1000 * (origin + start / (16 * tempo) - onset), 6)
+        release_ms = round(1000 * (origin + end / (16 * tempo) - release), 6)
+        fret = pitch - track.strings[string - 1].value
+        if (
+            attack_ms
+            or release_ms
+            or techniques
+            or fret != note_fret(note)
+            or end < intended_end
+        ):
+            changes.append(
+                dict(
+                    row,
+                    attack_shift_ms=attack_ms,
+                    release_shift_ms=release_ms,
+                    gp5_fret=fret,
+                    gp5_midi=pitch,
+                    ties=info["ties"],
+                    truncated=end < intended_end,
+                    omitted=sorted(techniques),
+                )
+            )
+    return dict(
+        track=track.number,
+        name=track.name,
+        source_events=len(notes),
+        tie_segments=sum(item["ties"] for item in details.values()),
+        changes=changes,
+    )
 
 
 def export_gp5(
@@ -184,6 +300,7 @@ def export_gp5(
 
     song.tracks.clear()
     expected: list[list[tuple[int, int, int, int]]] = []
+    sources: list[tuple[list[dict[str, Any]], dict[int, tuple[int, int, int]]]] = []
     for arr_idx, arr in enumerate(arrangements):
         role = str(arr.get("role", "lead")).strip().lower()
         is_bass = role == "bass"
@@ -208,7 +325,8 @@ def export_gp5(
         notes = sorted(flatten_chord_notes(arr), key=note_time)
         attacks: dict[int, dict[int, tuple[int, dict[str, Any]]]] = {}
         last_attack: dict[int, int] = {}
-        for n in notes:
+        placements: dict[int, tuple[int, int, int]] = {}
+        for index, n in enumerate(notes):
             string = n_strings - note_string(n)
             if not 1 <= string <= n_strings:
                 continue
@@ -218,7 +336,16 @@ def export_gp5(
                 continue
             release = max(slot + 1, position(note_time(n) + note_dur(n), attack=False))
             attacks.setdefault(slot, {})[string] = release, n
+            placements[index] = (string, slot * 120, release * 120)
             last_attack[string] = slot
+        sources.append((notes, placements))
+        slides = {
+            (placements[i][0], placements[i][1])
+            for i, target in slide_destinations(notes).items()
+            if i in placements
+            and target in placements
+            and placements[i][2] == placements[target][1]
+        }
         starts = sorted(attacks)
         events = []
         following: dict[int, int] = {}
@@ -259,6 +386,18 @@ def export_gp5(
                         gp_note.effect.hammer = bool({"hammer_on", "pull_off"} & techs)
                         gp_note.effect.palmMute = "palm_mute" in techs
                         gp_note.effect.vibrato = "vibrato" in techs
+                        if (string, cur * 120) in slides and cur + k == fresh[string][
+                            0
+                        ]:
+                            gp_note.effect.slides = [gp.SlideType.shiftSlideTo]
+                        if "bend" in techs and cur + k == fresh[string][0]:
+                            points = _bend_points(n)
+                            if points:
+                                gp_note.effect.bend = gp.BendEffect(
+                                    type=gp.BendType.bend,
+                                    value=max(v for _, v in points) * 25,
+                                    points=[gp.BendPoint(p, v) for p, v in points],
+                                )
                     beat.notes.append(gp_note)
                 beat.duration = gp.Duration(value=val, isDotted=dotted)
                 voice.beats.append(beat)
@@ -271,13 +410,24 @@ def export_gp5(
         candidate = Path(tmp) / dest.name
         guitarpro.write(song, str(candidate))
         verified = guitarpro.parse(str(candidate))
-        for index, (track, reference) in enumerate(
-            zip(verified.tracks, expected, strict=True), 1
-        ):
-            if _read_gp5_events(track) != reference:
-                raise ValueError(
-                    f"GP5 track {index} changed attacks, tuning or tied releases"
-                )
+        parts = [
+            _part_report(
+                track, notes, placements, reference, downbeats[0], verified.tempo
+            )
+            for track, (notes, placements), reference in zip(
+                verified.tracks, sources, expected, strict=True
+            )
+        ]
+        digest = file_sha256(candidate)
+        report = dict(
+            gp5_sha256=digest,
+            source_bpm=bpm,
+            gp5_bpm=verified.tempo,
+            origin_s=downbeats[0],
+            grid_denominator=32,
+            parts=parts,
+        )
+        validate_gp5_report(report, digest, verified)
         candidate.replace(dest)
     total_notes = sum(
         sum(note.type == gp.NoteType.normal for note in b.notes)
@@ -293,4 +443,5 @@ def export_gp5(
         "measures": len(verified.measureHeaders),
         "notes": total_notes,
         "dropped_notes": len(notes_all) - total_notes,
+        "interchange": report,
     }

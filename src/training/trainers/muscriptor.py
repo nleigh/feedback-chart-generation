@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import math
 import os
@@ -15,8 +16,15 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from src.training.random_state import capture_training_rng, restore_training_rng
+from src.training.corpus_schema import sha256
+from src.training.epoch_checkpoint import (
+    BestCheckpoint,
+    load_resume_state,
+    fitting_identity,
+)
+from src.training.stem_window_dataset import read_stem
 import numpy as np
-import soundfile as sf
 import torch
 import torch.nn.functional as F
 from scipy.signal import resample_poly
@@ -148,18 +156,19 @@ def _extract_shifted_5s_chunk(
     lead_notes: list[dict[str, Any]],
     rhythm_notes: list[dict[str, Any]],
     semitones: int,
+    stem_sha256: str | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], list[dict[str, Any]]]:
     s0 = max(0, int(round(start_sec * MUSCRIPTOR_SAMPLE_RATE)))
     exact_start = s0 / float(MUSCRIPTOR_SAMPLE_RATE)
     if semitones == 0:
-        seg = _read_mono_wav_slice(wav_path, s0, CHUNK_SAMPLES)
+        seg = _read_mono_wav_slice(wav_path, s0, CHUNK_SAMPLES, expected=stem_sha256)
         actual_rate = 1.0
     else:
         frac = Fraction(2.0 ** (float(semitones) / 12.0)).limit_denominator(200)
         up, down = int(frac.denominator), int(frac.numerator)
         actual_rate = float(down) / float(up)
         src_samples = max(1, int(round(CHUNK_SAMPLES * actual_rate)))
-        raw = _read_mono_wav_slice(wav_path, s0, src_samples)
+        raw = _read_mono_wav_slice(wav_path, s0, src_samples, expected=stem_sha256)
         shifted = resample_poly(raw, up, down).astype(np.float32, copy=False)
         if len(shifted) < CHUNK_SAMPLES:
             seg = np.pad(shifted, (0, CHUNK_SAMPLES - len(shifted)))
@@ -236,6 +245,7 @@ class GuitarCorpusMuscriptorDataset(Dataset):
                 {
                     "song_id": str(rec["song_id"]),
                     "wav_path": wav_path,
+                    "stem_sha256": rec.get("guitar_16k_sha256"),
                     "duration": dur,
                     "lead_notes": lead_notes,
                     "rhythm_only_notes": rhythm_only,
@@ -304,6 +314,7 @@ class GuitarCorpusMuscriptorDataset(Dataset):
             song["lead_notes"],
             song["rhythm_only_notes"],
             semitones,
+            song.get("stem_sha256"),
         )
         if self.augment:
             seg = _apply_waveform_aug(seg, self.rng)
@@ -534,9 +545,7 @@ def evaluate_val_decode_f1(
     all_f1s: list[float] = []
 
     for song in subset:
-        wav, sr = sf.read(str(song["wav_path"]), dtype="float32")
-        if wav.ndim > 1:
-            wav = np.mean(wav, axis=-1, dtype=np.float32)
+        wav, sr = read_stem(song["wav_path"], song.get("stem_sha256"))
         tensor = torch.from_numpy(wav)
         events = list(
             tm_model.transcribe(
@@ -603,21 +612,37 @@ def evaluate_val_decode_f1(
     }
 
 
-def _extract_lora_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+def _adapter_tensors(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return {
-        k: v.detach().cpu().clone()
+        k: v
         for k, v in model.state_dict().items()
         if "lora_" in k or "self_wav.output_proj" in k
     }
 
 
+def _extract_lora_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu().clone() for k, v in _adapter_tensors(model).items()}
+
+
 def _load_lora_state_dict(
     model: torch.nn.Module, lora_sd: dict[str, torch.Tensor]
 ) -> None:
-    cur = model.state_dict()
-    for k, v in lora_sd.items():
-        if k in cur:
-            cur[k].copy_(v.to(device=cur[k].device, dtype=cur[k].dtype))
+    cur = _adapter_tensors(model)
+    if not cur or not isinstance(lora_sd, dict) or lora_sd.keys() != cur.keys():
+        raise ValueError("MuScriptor adapter keys differ from the active model")
+    for key, target in cur.items():
+        value = lora_sd[key]
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.shape != target.shape
+            or value.dtype != target.dtype
+            or value.layout != torch.strided
+            or not torch.isfinite(value).all()
+        ):
+            raise ValueError(f"Invalid MuScriptor adapter tensor: {key}")
+    with torch.no_grad():
+        for key, target in cur.items():
+            target.copy_(lora_sd[key])
 
 
 def export_merged_safetensors(
@@ -763,6 +788,17 @@ def export_corpus_lead_midis(
     }
 
 
+def _base_digest(model: torch.nn.Module) -> str:
+    """Fingerprint loaded weights in bounded memory even for remote model aliases."""
+    digest = hashlib.sha256()
+    for name, param in sorted(model.state_dict().items()):
+        digest.update(json.dumps([name, str(param.dtype), list(param.shape)]).encode())
+        digest.update(
+            param.detach().cpu().contiguous().view(-1).view(torch.uint8).numpy()
+        )
+    return digest.hexdigest()
+
+
 def train_muscriptor_lora(
     corpus_dir: Path,
     out_dir: Path,
@@ -806,6 +842,28 @@ def train_muscriptor_lora(
 
     manifest = json.loads(
         (corpus_dir / "corpus_manifest.json").read_text(encoding="utf-8")
+    )
+    training_config = dict(
+        corpus=fitting_identity(manifest, "guitar_16k"),
+        model_size=model_size,
+        role_mode=role_mode,
+        epochs=epochs,
+        samples_per_epoch=samples_per_epoch,
+        val_loss_chunks=val_loss_chunks,
+        val_decode_songs=val_decode_songs,
+        wise_val_songs=wise_val_songs,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        lr=lr,
+        weight_decay=weight_decay,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        train_mel_proj=train_mel_proj,
+        pitch_shift_semitones=pitch_shift_semitones,
+        max_note_tokens=max_note_tokens,
+        patience=patience,
+        seed=seed,
     )
     train_recs = [r for r in manifest if r.get("split") == "train"]
     val_recs = [r for r in manifest if r.get("split") == "val"]
@@ -859,6 +917,12 @@ def train_muscriptor_lora(
                 enabled=True, device_type="cuda", dtype=torch.bfloat16
             )
 
+        training_config["base"] = _base_digest(lm)
+        resume_state = (
+            load_resume_state(state_path, best_adapter_path, training_config)
+            if resume
+            else None
+        )
         orig_mel_proj_state = {
             k: v.detach().cpu().clone()
             for k, v in lm.state_dict().items()
@@ -943,8 +1007,8 @@ def train_muscriptor_lora(
         history: list[dict[str, Any]] = []
         train_finished = False
 
-        if resume:
-            st = torch.load(str(state_path), map_location="cpu", weights_only=False)
+        if resume_state is not None:
+            st = resume_state
             _load_lora_state_dict(lm, st["lora_state"])
             optimizer.load_state_dict(st["optimizer"])
             scheduler.load_state_dict(st["scheduler"])
@@ -955,6 +1019,8 @@ def train_muscriptor_lora(
             best_epoch = int(st["best_epoch"])
             no_improve = int(st["no_improve"])
             history = list(st["history"])
+            best_file = BestCheckpoint(best_adapter_path, st["best_checkpoint_sha256"])
+            restore_training_rng(st["rng_state"], train_ds.rng)
             train_finished = bool(st.get("train_finished", False))
             print(
                 f"[Resume] Restored MuScriptor LoRA epoch {st['epoch']}/{epochs} "
@@ -989,6 +1055,7 @@ def train_muscriptor_lora(
                 },
                 best_adapter_path,
             )
+            best_file = BestCheckpoint(best_adapter_path, sha256(best_adapter_path))
 
         if not train_finished:
             for epoch in range(start_epoch, epochs + 1):
@@ -1064,14 +1131,13 @@ def train_muscriptor_lora(
                     best_val_loss = min(best_val_loss, val_loss)
                     best_epoch = epoch
                     no_improve = 0
-                    _torch_save_atomic(
+                    best_file.stage(
                         {
                             "epoch": epoch,
                             "lora_state": _extract_lora_state_dict(lm),
                             "val_loss": val_loss,
                             "val_f1": val_f1,
                         },
-                        best_adapter_path,
                     )
                     print(
                         f"  -> Saved new best MuScriptor LoRA (epoch {epoch}, F1={cur_f1:.4f}, val_loss={val_loss:.4f})",
@@ -1095,9 +1161,14 @@ def train_muscriptor_lora(
                         "no_improve": no_improve,
                         "history": history,
                         "train_finished": train_finished,
+                        "best_checkpoint_sha256": best_file.digest,
+                        "previous_best_sha256": best_file.previous,
+                        "rng_state": capture_training_rng(train_ds.rng),
+                        "training_config": training_config,
                     },
                     state_path,
                 )
+                best_file.publish()
 
                 if stop_early:
                     print(
@@ -1121,8 +1192,9 @@ def train_muscriptor_lora(
                         "best_val_loss": best_val_loss,
                     }
 
+        best_file.verify()
         best_ck = torch.load(
-            str(best_adapter_path), map_location="cpu", weights_only=False
+            str(best_adapter_path), map_location="cpu", weights_only=True
         )
         _load_lora_state_dict(lm, best_ck["lora_state"])
         del optimizer, scheduler

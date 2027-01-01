@@ -360,7 +360,7 @@ def fit_temporal_technique_head(
     latent_masks: np.ndarray | None = None,
     source_kind: str = "isolated_guitar",
 ) -> tuple[TemporalGuitarTechniqueHead, dict[str, Any]]:
-    """Train the temporal head with class-balanced BCE and calibrate F1 thresholds.
+    """Train with class-balanced BCE and omit unknown (NaN) labels from scoring.
 
     Args:
         frames: ``(N, T, 92)`` float sequence tensors (T may be < 128).
@@ -429,10 +429,20 @@ def fit_temporal_technique_head(
     head = TemporalGuitarTechniqueHead(
         n_classes=targ.shape[1], latent_dim=latent_dim
     ).to(dtype=torch.float32)
+    known = ~torch.isnan(targ)
+    if (
+        not known.any(dim=1).all()
+        or not ((targ[known] == 0) | (targ[known] == 1)).all()
+    ):
+        raise ValueError("Each training row needs verified binary technique labels")
+    targ = targ.nan_to_num()
     pos = targ.sum(dim=0).clamp(min=1.0)
-    neg = (1.0 - targ).sum(dim=0).clamp(min=1.0)
+    neg = (known.float() - targ).sum(dim=0).clamp(min=1.0)
     pos_weight = torch.clamp(torch.sqrt(neg / pos), 1.0, float(pos_weight_cap))
-    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    fully_labeled = bool(known.all())
+    loss_fn = nn.BCEWithLogitsLoss(
+        pos_weight=pos_weight, reduction="mean" if fully_labeled else "none"
+    )
     optimizer = torch.optim.Adam(
         head.parameters(), lr=float(lr), weight_decay=float(weight_decay)
     )
@@ -452,6 +462,8 @@ def fit_temporal_technique_head(
                 lat_msk[idx] if lat_msk is not None else None,
             )
             loss = loss_fn(logits, targ[idx])
+            if not fully_labeled:
+                loss = loss[known[idx]].mean()
             loss.backward()
             optimizer.step()
 
@@ -491,13 +503,25 @@ def fit_temporal_technique_head(
         )
     val_probs = torch.sigmoid(val_logits).numpy()
     y_eval = np.asarray(eval_labels, dtype=np.float32)
+    if (
+        y_eval.shape != val_probs.shape
+        or not ((y_eval == 0) | (y_eval == 1) | np.isnan(y_eval)).all()
+    ):
+        raise ValueError("Expected binary or unknown validation labels")
     thresholds: dict[str, float] = {}
     class_metrics: dict[str, dict[str, Any]] = {}
     for c_i, name in enumerate(head.classes):
-        f1, th = _threshold_from_probs(val_probs[:, c_i], y_eval[:, c_i])
+        valid = np.isfinite(y_eval[:, c_i])
+        f1, th = (
+            _threshold_from_probs(val_probs[valid, c_i], y_eval[valid, c_i])
+            if valid.any()
+            else (0.0, head.thresholds[name])
+        )
         thresholds[name] = th
         class_metrics[name] = {
-            "f1": round(f1, 4),
+            "f1": round(f1, 4) if valid.any() else None,
+            "known": int(valid.sum()),
+            "unknown": int((~valid).sum()),
             "threshold": th,
             "positives": int(np.sum(y_eval[:, c_i] >= 0.5)),
         }

@@ -84,6 +84,8 @@ class CorpusAnnotations(BaseModel):
 
 def validate_source_groups(rows: list[dict[str, Any]]) -> None:
     """Check declared family and performer evidence across all loaded manifests."""
+    from src.training.open_technique_corpora import matches_dataset
+
     owners: dict[tuple[str, str], str] = {}
     for row in rows:
         split = row.get("split")
@@ -91,8 +93,7 @@ def validate_source_groups(rows: list[dict[str, Any]]) -> None:
             value = row.get(key)
             if (
                 isinstance(value, str)
-                and "".join(c for c in value.casefold() if c.isalnum())
-                in {"idmtsmtchords", "7544213", "zenodo7544213"}
+                and matches_dataset(value, "IDMT-SMT-Chords", "7544213")
                 and split != "test"
             ):
                 raise ValueError("IDMT-SMT-Chords is for evaluation only")

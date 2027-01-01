@@ -16,6 +16,7 @@ from src.audio.long_audio_splitter import (
     probe_audio_media,
 )
 from src.orchestration.native_work import run_native_work
+from src.orchestration.owned_call import cancel_and_drain
 from src.orchestration.owned_directory import owned_directory
 from src.orchestration.windows_command import run_owned_command_async
 from src.pipeline.chart_options import ChartPreset
@@ -30,6 +31,7 @@ def summarize_model_run(report: dict[str, Any]) -> dict[str, str]:
     sep_raw = report.get("separator")
     separator = {
         "bs_roformer": "BS-Roformer",
+        "stem_fission": "Stem Fission Large (highest) + BS-Roformer",
         "htdemucs_6s": "Demucs (6 stems)",
         "none": "Off",
     }.get(sep_raw if isinstance(sep_raw, str) else "")
@@ -82,22 +84,8 @@ async def run_song_worker(
     config_path = work_dir / "worker.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
 
-    async def monitor() -> None:
-        previous = ""
-        while True:
-            path = work_dir / "progress.json"
-            try:
-                stage = json.loads(path.read_text(encoding="utf-8"))["stage"]
-            except (OSError, ValueError, KeyError):
-                stage = previous
-            if stage and stage != previous:
-                await progress_callback(stage, {"workflow": "specialist"})
-                previous = stage
-            await asyncio.sleep(0.5)
-
-    monitor_task = asyncio.create_task(monitor())
-    try:
-        result = await run_owned_command_async(
+    command = asyncio.create_task(
+        run_owned_command_async(
             [
                 sys.executable,
                 str(Path(__file__).with_name("song_worker.py")),
@@ -109,14 +97,32 @@ async def run_song_worker(
             memory_limit_bytes=48 * 1024**3,
             active_process_limit=128,
         )
-        if result.returncode:
-            raise RuntimeError(
-                f"Specialist chart worker failed: {result.stderr[-4000:]}"
-            )
-        return json.loads((work_dir / "chart_report.json").read_text(encoding="utf-8"))
-    finally:
-        monitor_task.cancel()
-        await asyncio.gather(monitor_task, return_exceptions=True)
+    )
+    previous = ""
+    path = work_dir / "progress.json"
+    try:
+        while True:
+            await asyncio.wait({command}, timeout=0.5)
+            finished = command.done()
+            if finished:
+                result = command.result()
+                if result.returncode:
+                    raise RuntimeError(
+                        f"Specialist chart worker failed: {result.stderr[-4000:]}"
+                    )
+            try:
+                stage = json.loads(path.read_text(encoding="utf-8"))["stage"]
+            except (OSError, ValueError, KeyError, TypeError):
+                stage = previous
+            if isinstance(stage, str) and stage and stage != previous:
+                await progress_callback(stage, {"workflow": "specialist"})
+                previous = stage
+            if finished:
+                break
+    except BaseException:
+        await cancel_and_drain(command)
+        raise
+    return json.loads((work_dir / "chart_report.json").read_text(encoding="utf-8"))
 
 
 async def process_specialist_source(

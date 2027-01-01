@@ -40,6 +40,50 @@ from src.ml.neural_guitar_heads import (  # noqa: E402
 from src.ml.tab_note_acoustics import extract_note_temporal_sequence  # noqa: E402
 
 
+def _supervised_notes(ann: dict[str, Any]) -> list[dict[str, Any]]:
+    """Filter unknown labels before sampling examples or propagating slide evidence."""
+    from src.training.open_technique_corpora import requires_technique_mask
+
+    if ann.get("technique_supervision", True) is not True:
+        return []
+    notes = ann.get("lead_notes") or []
+    if not requires_technique_mask(ann):
+        return list(notes) if any(n.get("techniques") for n in notes) else []
+    admitted = []
+    for note in notes:
+        verified = note.get("verified_techniques", ann.get("verified_techniques", []))
+        if not isinstance(verified, list) or any(
+            name not in TECHNIQUE_CLASSES_V2 for name in verified
+        ):
+            raise ValueError("Unknown verified technique class")
+        if "verified_techniques" in ann and not set(verified) <= set(
+            ann["verified_techniques"]
+        ):
+            raise ValueError("Note exceeds verified technique classes")
+        if verified:
+            admitted.append(
+                {
+                    **note,
+                    "verified_techniques": verified,
+                    "techniques": [
+                        name for name in note.get("techniques", []) if name in verified
+                    ],
+                }
+            )
+    return admitted
+
+
+def _verify_training_pair(
+    record: dict[str, Any], annotations: Path, audio: Path
+) -> None:
+    """Check declared file identities before and after technique extraction."""
+    from src.training.corpus_schema import sha256
+
+    for path, key in ((annotations, "annotation_sha256"), (audio, "audio_sha256")):
+        if key in record and sha256(path) != record[key]:
+            raise ValueError(f"Changed technique input: {path}")
+
+
 def extract_song_technique_dataset(
     ann_path: Path,
     wav_path: Path,
@@ -51,10 +95,8 @@ def extract_song_technique_dataset(
     if not (ann_path.is_file() and wav_path.is_file()):
         return [], []
     ann = json.loads(ann_path.read_text(encoding="utf-8"))
-    raw_notes = ann.get("lead_notes") or []
-    if len(raw_notes) < 12:
-        return [], []
-    if not any(n.get("techniques") for n in raw_notes):
+    raw_notes = _supervised_notes(ann)
+    if not raw_notes or len(ann["lead_notes"]) < 12:
         return [], []
 
     open_midi = [
@@ -83,6 +125,7 @@ def extract_song_technique_dataset(
                 "fret": int(n.get("fret", 0)),
                 "midi": int(n.get("pitch", open_midi[s0] + int(n.get("fret", 0)))),
                 "gt_techniques": list(n.get("techniques") or []),
+                "verified": n.get("verified_techniques"),
             }
         )
 
@@ -207,7 +250,9 @@ def extract_song_technique_dataset(
         target_classes = TECHNIQUE_CLASSES_V2 if use_v2 else TECHNIQUE_CLASSES
         y_vals: list[float] = []
         for cls_name in target_classes:
-            if cls_name == "slide":
+            if n["verified"] is not None and cls_name not in n["verified"]:
+                y_vals.append(-1.0)
+            elif cls_name == "slide":
                 y_vals.append(
                     1.0 if ("slide" in gt_set or "slide" in prev_gt_set) else 0.0
                 )
@@ -226,6 +271,8 @@ def extract_song_technique_dataset(
             else:
                 y_vals.append(1.0 if cls_name in gt_set else 0.0)
         y_vec = np.array(y_vals, dtype=np.float32)
+        if not (y_vec >= 0).any():
+            continue
         xs.append(feat)
         ys.append(y_vec)
         prev_by_string[s] = n
@@ -454,13 +501,17 @@ def train_technique_head_from_corpus(
             continue
         ann_path = Path(rec["annotations"])
         wav_path = Path(rec.get("guitar_22k") or rec.get("audio") or "")
+        _verify_training_pair(rec, ann_path, wav_path)
         xs, ys = extract_song_technique_dataset(
             ann_path, wav_path, feature_version=feature_version
         )
+        _verify_training_pair(rec, ann_path, wav_path)
         if not xs:
             continue
         processed += 1
-        if rec.get("split") == "val" or (not strict_splits and processed % 6 == 0):
+        if rec.get("split") == "val" or (
+            not strict_splits and "split" not in rec and processed % 6 == 0
+        ):
             x_va.extend(xs)
             y_va.extend(ys)
         else:
@@ -548,10 +599,8 @@ def extract_song_temporal_technique_dataset(
     if not (ann_path.is_file() and wav_path.is_file()):
         return empty
     ann = json.loads(ann_path.read_text(encoding="utf-8"))
-    raw_notes = ann.get("lead_notes") or []
+    raw_notes = _supervised_notes(ann)
     if not raw_notes:
-        return empty
-    if not any(n.get("techniques") for n in raw_notes):
         return empty
 
     open_midi = [
@@ -592,6 +641,7 @@ def extract_song_temporal_technique_dataset(
                 "fret": int(n.get("fret", 0)),
                 "midi": int(n.get("pitch", open_midi[s0] + int(n.get("fret", 0)))),
                 "gt_techniques": list(n.get("techniques") or []),
+                "verified": n.get("verified_techniques"),
             }
         )
 
@@ -656,6 +706,10 @@ def extract_song_temporal_technique_dataset(
         for name in gt_set | ({"slide"} if "slide" in prev_gt_set else set()):
             if name in TECHNIQUE_CLASSES_V2:
                 y_vec[TECHNIQUE_CLASSES_V2.index(name)] = 1.0
+        if n["verified"] is not None:
+            for idx, name in enumerate(TECHNIQUE_CLASSES_V2):
+                if name not in n["verified"]:
+                    y_vec[idx] = np.nan
         prev_by_string[s] = n
         sequences.append(seq.astype(np.float16))
         masks.append(seq_mask)
@@ -706,9 +760,12 @@ def train_temporal_technique_head_from_corpus(
             continue
         if strict_splits and rec.get("split") not in {"train", "val"}:
             continue
+        ann_path, wav_path = Path(rec["annotations"]), Path(rec["guitar_22k"])
+        _verify_training_pair(rec, ann_path, wav_path)
         seqs, msk, stat, lab = extract_song_temporal_technique_dataset(
-            Path(rec["annotations"]), Path(rec["guitar_22k"])
+            ann_path, wav_path
         )
+        _verify_training_pair(rec, ann_path, wav_path)
         if seqs.shape[0] == 0:
             continue
         processed += 1

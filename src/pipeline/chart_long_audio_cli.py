@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from src.pipeline.chart_options import FRONTIER_PROVIDERS
 import hashlib
 import math
 import json
@@ -30,10 +29,16 @@ from src.audio.long_audio_splitter import (
     probe_audio_media,
     sanitize_filename_component,
 )
-from src.config import PROJECT_ROOT
+from src.config import PROJECT_ROOT, get_env
 from src.orchestration.process_lock import ProcessLock
-from src.pipeline.chart_options import add_pipeline_arguments
+from src.pipeline.chart_options import (
+    FRONTIER_PROVIDERS,
+    SEPARATOR_CHOICES,
+    add_pipeline_arguments,
+)
 from src.pipeline.health_check import verify_feedpak_archive
+from src.utils.atomic_io import write_json_atomic
+from src.utils.hashing import file_sha256 as _sha256_file
 
 
 def _recipe_identity(inputs: tuple[Path, ...]) -> dict[str, Any]:
@@ -71,6 +76,7 @@ def _recipe_identity(inputs: tuple[Path, ...]) -> dict[str, Any]:
         "source_tree_sha256": code.hexdigest(),
         "python": sys.version,
         "versions": versions,
+        "muscriptor_uvx_version": get_env("MUSCRIPTOR_UVX_VERSION"),
         "tart_backend": os.getenv("RS_TART_BACKEND", "").strip().lower(),
         "bass_reattacks": os.getenv("RS_BASS_REATTACK_REFINEMENT") == "1",
         "assets": {name: _sha256_file(p) for name, p in chart_assets().items()},
@@ -78,12 +84,13 @@ def _recipe_identity(inputs: tuple[Path, ...]) -> dict[str, Any]:
     }
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _chart_identity(inputs: tuple[Path, ...], separator: str | None) -> dict[str, Any]:
+    identity = _recipe_identity(inputs)
+    if separator == "stem_fission":
+        from src.audio.stem_fission_runner import verified_identity
+
+        identity["stem_fission"] = verified_identity()
+    return identity
 
 
 def _plan_digest(parts: list[dict[str, Any]]) -> str:
@@ -443,10 +450,7 @@ def _report_artifacts(
 
 
 def _write_manifest(manifest_path: Path, payload: dict[str, Any]) -> None:
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = manifest_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(manifest_path)
+    write_json_atomic(manifest_path, payload, trailing_newline=True)
 
 
 def chart_long_audio(
@@ -502,6 +506,7 @@ def chart_long_audio(
 ) -> dict[str, Any]:
     """Split a long audio file into playable segments and chart each into its own .feedpak."""
     selected_exporters: tuple[str, ...] = ("feedpak",)
+    resolved_separator = separator
     recipe_digest = ""
     expected_formats: tuple[str, ...] | None = None
     if preset is not None or pipeline_config is not None or exporters is not None:
@@ -516,7 +521,9 @@ def chart_long_audio(
             qa_mode=qa_mode,
             exporters=exporters,
         )
-        selected_exporters = recipe.pipeline_config().exporters
+        pipeline = recipe.pipeline_config()
+        selected_exporters = pipeline.exporters
+        resolved_separator = pipeline.separator
         expected_formats = selected_exporters
         if sync_feedback and "feedpak" not in selected_exporters:
             raise ValueError("--sync-feedback requires the feedpak exporter")
@@ -580,7 +587,11 @@ def chart_long_audio(
     )
     print(_format_plan_table(plans, selected_parts))
 
-    identity_record = None if plan_only else _recipe_identity(recipe_inputs)
+    identity_record = (
+        None
+        if plan_only
+        else _chart_identity(recipe_inputs, None if split_only else resolved_separator)
+    )
     recipe_sha = hashlib.sha256(
         json.dumps(identity_record, sort_keys=True).encode()
     ).hexdigest()
@@ -807,6 +818,20 @@ def chart_long_audio(
             entry["elapsed_sec"] = elapsed
 
             report = _read_object(report_path) if proc.returncode == 0 else None
+            if report is not None:
+                try:
+                    unchanged = _chart_identity(
+                        recipe_inputs, resolved_separator
+                    ) == identity_record and _matches_digest(
+                        str(segment_path), entry["segment_sha256"]
+                    )
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    unchanged = False
+                if not unchanged:
+                    entry["status"] = "failed"
+                    entry["error"] = "Chart inputs changed during processing"
+                    _write_manifest(manifest_path, manifest)
+                    raise RuntimeError(f"Part {idx}: {entry['error']}")
             artifacts = (
                 _report_artifacts(report, selected_exporters)
                 if report is not None
@@ -994,7 +1019,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--looper", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--demucs", action="store_true", default=True)
     parser.add_argument("--no-demucs", dest="demucs", action="store_false")
-    parser.add_argument("--separator", choices=("auto", "roformer", "demucs", "none"))
+    parser.add_argument("--separator", choices=SEPARATOR_CHOICES)
     parser.add_argument(
         "--lead-rhythm-sep", choices=("auto", "on", "off"), default="auto"
     )

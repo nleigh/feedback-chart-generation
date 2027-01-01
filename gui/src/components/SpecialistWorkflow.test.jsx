@@ -5,6 +5,26 @@ import { FileDropzone } from './FileDropzone';
 import { PipelineVisualizer } from './PipelineVisualizer';
 
 describe('Specialist generation and QA', () => {
+  it('shows conversion changes for the available downloads and marks missing data', () => {
+    const show = (gp5_interchange, musicxml_interchange) => new JSDOM(renderToStaticMarkup(
+      <PipelineVisualizer status="complete" workflow="specialist" report={{
+        additional_formats: ['gp5', 'musicxml'], gp5_interchange, musicxml_interchange,
+      }} />
+    )).window.document;
+    expect(show().body.textContent).toContain('Conversion details unavailable');
+    const changes = [
+      { event: 1, string: 0, fret: 2, attack_s: 0, gp5_fret: 2, attack_shift_ms: -15, release_shift_ms: 5, truncated: true, omitted: ['bend'] },
+      { event: 2, string: 1, fret: 3, attack_s: 1, dropped: 'attack_overflow', omitted: [] },
+    ];
+    const part = { track: 1, name: 'Lead', source_events: 3, tie_segments: 1, changes };
+    const doc = show({ source_bpm: 120.4, gp5_bpm: 120, parts: [part] },
+      { musicxml_bpm: 121, parts: [{ ...part, changes: [] }] });
+    expect(doc.body.textContent).toContain('2 of 3 events changed · 1 dropped');
+    expect(doc.querySelector('tbody').textContent).toContain('Shortened at reattack · Omitted bend');
+    expect(doc.querySelector('tbody').textContent).toContain('Dropped overlapping attack');
+    expect(doc.querySelector('[aria-label="MusicXML conversion"]').textContent).toContain('No measured changes across 3 events.');
+  });
+
   it('requires an explicit QA selection before launch', () => {
     const props = { file: { name: 'song.wav', size: 100 }, onStartPipeline: vi.fn() };
     const unselected = new JSDOM(renderToStaticMarkup(<FileDropzone {...props} />)).window.document;

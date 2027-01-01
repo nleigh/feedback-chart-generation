@@ -6,6 +6,7 @@ import copy
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import pytest
 
 from src.audio.beat_meter_tracker import (
     decode_bar_viterbi,
@@ -275,3 +276,87 @@ class TestBeatMeterTracker:
                 if n_el.find("chord") is None
             )
             assert dur_sum == 12
+
+
+def test_confirmed_compound_bars_keep_pickup_notes_and_curve_through_export() -> None:
+    origin = 3.2715
+    raw = [origin + 0.3 * i for i in range(32)]
+    bars = raw[2::6]
+    notes = [
+        dict(
+            t=3.4512,
+            d=0.687,
+            string=2,
+            fret=7,
+            midi=57,
+            techniques=["bend"],
+            bend_points=[
+                dict(t=3.4512, v=0),
+                dict(t=3.6812, v=1),
+                dict(t=4.1382, v=0),
+            ],
+        )
+    ]
+    saved = copy.deepcopy(notes)
+    beats, meter = track_beats_and_meter(
+        np.zeros(1),
+        22050,
+        origin=origin,
+        duration=45,
+        raw_beat_times=raw,
+        notes=notes,
+        lock_pulse=True,
+        locked_downbeats=bars,
+        locked_beat_unit=8,
+    )
+    assert meter["bars_locked"] and meter["pulse_locked"]
+    assert meter["estimated_bpm"] == 100
+    assert meter["downbeat_scores"] == [0.25] * len(raw)
+    assert [b["time"] for b in beats if b["measure"] > 0] == pytest.approx(bars)
+    assert [b["time"] for b in beats] == pytest.approx(raw)
+    assert meter["time_signature_events"][0]["code"] == "TS:6/8"
+    mxml = ET.fromstring(export_musicxml(notes, beats, meter_map=meter))
+    assert any(
+        t.findtext("beats") == "6" and t.findtext("beat-type") == "8"
+        for t in mxml.findall("part/measure/attributes/time")
+    )
+    assert notes == saved
+
+
+@pytest.mark.parametrize("length", [7, 9, 12])
+def test_confirmed_long_bars_keep_partial_tail(length: int) -> None:
+    raw = [0.25 * i for i in range(2 * length + 5)]
+    beats, meter = track_beats_and_meter(
+        np.zeros(1),
+        22050,
+        raw_beat_times=raw,
+        lock_pulse=True,
+        locked_downbeats=raw[2::length],
+        locked_beat_unit=8,
+    )
+    assert meter["base_meter"] == length
+    assert [event["code"] for event in meter["time_signature_events"]] == [
+        f"TS:{length}/8"
+    ]
+    assert [b["time"] for b in beats if b["measure"] > 0] == raw[2::length]
+    xml = ET.fromstring(export_musicxml([], beats, meter_map=meter))
+    assert [
+        (t.findtext("beats"), t.findtext("beat-type")) for t in xml.findall(".//time")
+    ] == [("2", "8"), (str(length), "8")]
+
+
+def test_confirmation_requires_valid_complete_bars_on_the_grid() -> None:
+    raw = [i * 0.5 for i in range(17)]
+    for bars in ([0.1, 2, 4, 6], [0, 2, 2, 4], [0, 4, 6], [0, 2], []):
+        with pytest.raises(ValueError, match="Locked downbeats"):
+            track_beats_and_meter(
+                np.zeros(1),
+                22050,
+                raw_beat_times=raw,
+                lock_pulse=True,
+                locked_downbeats=bars,
+            )
+    with pytest.raises(ValueError, match="locked pulse"):
+        track_beats_and_meter(
+            np.zeros(1), 22050, raw_beat_times=raw, locked_downbeats=raw[::4]
+        )

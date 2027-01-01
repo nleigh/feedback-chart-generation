@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from src.config import resolve_tart_trial
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -185,19 +187,14 @@ class TestAnalysisDurationNormalizationHelper:
         self,
     ) -> None:
         sf_path = (
-            REPO_ROOT
-            / "scratch"
-            / "tart-trial"
+            resolve_tart_trial()
             / "upstream"
             / "pipeline_utils"
             / "string_fret_inference_script.py"
         )
         if not sf_path.is_file():
             pytest.skip("Local TART upstream checkout not present")
-        mod = _load_module(
-            "scratch/tart-trial/upstream/pipeline_utils/string_fret_inference_script.py",
-            "string_fret_inf_tml1",
-        )
+        mod = _load_module(str(sf_path), "string_fret_inf_tml1")
         raw_notes = [
             {"start": 1.00, "duration": 0.03, "pitch": 64},
             {"start": 1.08, "duration": 0.03, "pitch": 64},

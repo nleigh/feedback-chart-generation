@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable, Sequence
+import os
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 import soundfile as sf
@@ -13,21 +16,51 @@ import soundfile as sf
 from src.training.corpus_schema import CorpusSongRecord
 
 
+@contextmanager
+def _stem_stream(path: Path | str, expected: str | None) -> Iterator[BinaryIO]:
+    with Path(path).open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        yield stream
+        if expected is None:
+            return
+        stream.seek(0)
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = Path(path).stat()
+        if (
+            digest != expected
+            or not os.path.samestat(before, after)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+        ):
+            raise ValueError(f"Changed training stem: {path}")
+
+
+def read_stem(
+    path: Path | str, expected: str | None, *, start: int = 0, frames: int = -1
+) -> tuple[np.ndarray, int]:
+    """Decode and verify the same open file before releasing samples to a loader."""
+    with _stem_stream(path, expected) as stream:
+        data, rate = sf.read(stream, start=start, frames=frames, dtype="float32")
+    if data.ndim > 1:
+        data = np.mean(data, axis=-1, dtype=np.float32)
+    return np.asarray(data, dtype=np.float32), int(rate)
+
+
 def read_mono_window(
-    path: Path | str, start_sample: int, num_samples: int
+    path: Path | str,
+    start_sample: int,
+    num_samples: int,
+    *,
+    expected: str | None = None,
 ) -> np.ndarray:
     """Read and zero-pad a float32 mono window from disk."""
     frames = max(1, int(num_samples))
-    data, _ = sf.read(
-        str(path),
+    data, _ = read_stem(
+        path,
+        expected,
         start=max(0, int(start_sample)),
         frames=frames,
-        dtype="float32",
-        always_2d=False,
-        fill_value=0.0,
     )
-    if data.ndim > 1:
-        data = np.mean(data, axis=-1, dtype=np.float32)
     if len(data) < frames:
         data = np.pad(data, (0, frames - len(data)))
     return np.asarray(data[:frames], dtype=np.float32)
@@ -38,10 +71,20 @@ def load_song_labels(
 ) -> tuple[Path, float, list[dict[str, Any]], list[dict[str, Any]]]:
     """Read waveform metadata and the common lead/rhythm role annotations."""
     path = Path(record["guitar_16k" if sample_rate == 16000 else "guitar_22k"])
-    info = sf.info(path)
-    if info.samplerate != sample_rate:
-        raise ValueError(f"Expected {sample_rate} Hz audio in {path}")
-    payload = json.loads(Path(record["annotations"]).read_text(encoding="utf-8"))
+    expected = record.get(
+        "guitar_16k_sha256" if sample_rate == 16000 else "audio_sha256"
+    )
+    with _stem_stream(path, expected) as stream:
+        info = sf.info(stream)
+        if info.samplerate != sample_rate:
+            raise ValueError(f"Expected {sample_rate} Hz audio in {path}")
+    labels = Path(record["annotations"]).read_bytes()
+    if (
+        "annotation_sha256" in record
+        and hashlib.sha256(labels).hexdigest() != record["annotation_sha256"]
+    ):
+        raise ValueError(f"Changed training annotations: {record['annotations']}")
+    payload = json.loads(labels)
     return (
         path,
         info.frames / sample_rate,
@@ -72,6 +115,12 @@ class LazyGuitarStemChunkDataset:
         self.window_samples = round(window_sec * sample_rate)
         self.frames_per_second = frames_per_second
         self.augment = augment
+        self.stem_digests = {
+            index: record.guitar_16k_sha256
+            if sample_rate == 16000
+            else record.audio_sha256
+            for index, record in enumerate(records)
+        }
         self.songs = [
             load_song_labels(record.model_dump(), sample_rate) for record in records
         ]
@@ -87,11 +136,15 @@ class LazyGuitarStemChunkDataset:
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         song, offset = self.windows[index]
-        path, _, lead, rhythm = self.songs[song]
+        path, song_duration, lead, rhythm = self.songs[song]
         start = offset / self.sample_rate
-        stop = start + self.window_samples / self.sample_rate
-        waveform = read_mono_window(path, offset, self.window_samples)
-        frame_count = round((stop - start) * self.frames_per_second) + 1
+        stop = min(song_duration, (offset + self.window_samples) / self.sample_rate)
+        waveform = read_mono_window(
+            path, offset, self.window_samples, expected=self.stem_digests.get(song)
+        )
+        frame_count = (
+            round(self.window_samples / self.sample_rate * self.frames_per_second) + 1
+        )
         mask = np.ones((frame_count, 88), dtype=np.float32)
         truncated = np.zeros_like(mask, dtype=bool)
         role_notes: list[list[dict[str, Any]]] = []
@@ -126,13 +179,14 @@ class LazyGuitarStemChunkDataset:
                     )
                     mask[first:last, pitch] = weight
                     if weight and carried_in:
-                        guard = min(
+                        onset_guard = min(
                             frame_count,
                             max(last, int(np.ceil(0.05 * self.frames_per_second))),
                         )
-                        truncated[first:guard, pitch] = True
+                        truncated[first:onset_guard, pitch] = True
             role_notes.append(local)
-        mask[truncated] = 0.0
+        mask[truncated] = 0
+        mask[int(np.ceil((stop - start) * self.frames_per_second)) :] = 0
         return {
             "waveform": waveform if self.augment is None else self.augment(waveform),
             "start_sec": start,

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 from unittest.mock import MagicMock, patch
 
 import mido
 import numpy as np
+import pytest
 
 from src.ml.yourmt3_transcriber import (
     _deduplicate_yourmt3_notes,
@@ -16,6 +18,40 @@ from src.ml.yourmt3_transcriber import (
     transcribe_guitar_with_yourmt3,
     yourmt3_notes_to_candidates,
 )
+
+
+def test_adapter_rejects_replaced_and_unstable_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never reuse an adapter after a same-size checkpoint replacement."""
+    from src.ml import yourmt3_transcriber as ymt
+
+    checkpoint = tmp_path / "test.ckpt"
+    checkpoint.write_bytes(b"one")
+    original = checkpoint.stat()
+    monkeypatch.setattr(ymt, "_ADAPTER_CACHE", {})
+    monkeypatch.setattr(ymt, "_install_yourmt3_transformers_compat", MagicMock())
+    monkeypatch.setattr(ymt, "_patch_yourmt3_t5_attention_blocks", MagicMock())
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "mt3_infer.adapters.yourmt3", module)
+    unstable = MagicMock()
+    unstable.load_model.side_effect = lambda **kw: checkpoint.write_bytes(b"new")
+    module.YourMT3Adapter.side_effect = [
+        MagicMock(),
+        MagicMock(),
+        unstable,
+        MagicMock(),
+    ]
+    first = ymt.load_yourmt3_adapter(checkpoint, device="cpu")
+    assert ymt.load_yourmt3_adapter(checkpoint, device="cpu") is first
+    checkpoint.write_bytes(b"two")
+    os.utime(checkpoint, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert ymt.load_yourmt3_adapter(checkpoint, device="cpu") is not first
+    checkpoint.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="checkpoint changed"):
+        ymt.load_yourmt3_adapter(checkpoint, device="cpu")
+    assert not ymt._ADAPTER_CACHE
+    assert ymt.load_yourmt3_adapter(checkpoint, device="cpu") is not unstable
 
 
 def _make_sample_midi() -> mido.MidiFile:

@@ -252,6 +252,50 @@ class TestFeedPakNativeFeatures:
             ok, reason = fb_notation.validate_notation(payload)
             assert ok, reason
 
+    def test_timeline_and_staff_use_tracker_signatures(self) -> None:
+        grid = [
+            dict(time=i * 0.25, measure={2: 1, 14: 2}.get(i, -1)) for i in range(20)
+        ]
+        notes = [dict(t=i * 0.25, d=0.25, midi=55) for i in range(20)]
+        events = [
+            dict(time=0.5, numerator=12, denominator=8),
+            dict(time=3.5, numerator=6, denominator=8),
+        ]
+        timeline = build_song_timeline_payload(grid, [], time_signatures=events)
+        assert timeline["time_signatures"] == [
+            dict(time=0.5, ts=[12, 8]),
+            dict(time=3.5, ts=[6, 8]),
+        ]
+        staff = build_feedback_notation_payload(notes, grid, time_signatures=events)
+        assert staff == build_feedback_notation_payload(
+            notes, grid, time_signatures=timeline["time_signatures"]
+        )
+        measures = staff["measures"]
+        assert [m["idx"] for m in measures] == [0, 1, 2]
+        assert [m.get("ts") for m in measures] == [[12, 8], None, [6, 8]]
+        assert measures[0]["tempo"] == 120
+        assert timeline["tempos"] == [{"time": 0.0, "bpm": 120}]
+        pulses = [b for m in measures for b in m["staves"]["rh"]["voices"][0]["beats"]]
+        assert [b["t"] for b in pulses] == [n["t"] for n in notes]
+        assert all(b["dur"] == 8 for b in pulses)
+
+    def test_meter_change_preserves_quarter_tempo(self) -> None:
+        """A 6/8 to 3/4 transition can keep the same quarter-note tempo."""
+        from src.formatting.meter import grid_meter
+
+        times = [0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5]
+        beats = [
+            dict(time=t, measure={0: 1, 6: 2}.get(i, -1)) for i, t in enumerate(times)
+        ]
+        signatures = [dict(time=0.0, ts=[6, 8]), dict(time=1.5, ts=[3, 4])]
+        meter = grid_meter(beats, signatures)
+        assert meter["estimated_bpm"] == 120
+        timeline = build_song_timeline_payload(
+            beats, [], time_signatures=meter["time_signature_events"]
+        )
+        assert timeline["time_signatures"] == signatures
+        assert timeline["tempos"] == [{"time": 0.0, "bpm": 120.0}]
+
     def test_karaoke_drums_and_piano_gates_and_synthetic_extraction(
         self, tmp_path: Path
     ) -> None:

@@ -64,6 +64,25 @@ class RoformerSeparator:
         return StemBundle(audio, guitar, stems, self.name)
 
 
+class StemFissionSeparator:
+    """Combine RoFormer guitar fusion with Stem Fission companion tracks."""
+
+    name = "stem_fission"
+
+    def separate(self, audio: AudioInput, work_dir: Path) -> StemBundle:
+        """Preserve guitar fusion before replacing the three shared stems."""
+        from src.audio.stem_fission_runner import companions
+
+        base = RoformerSeparator().separate(audio, work_dir)
+        if (
+            base.backend == "none"
+            or not {"guitar", "piano", "other"} <= base.stems.keys()
+        ):
+            raise RuntimeError("Stem Fission charting requires six-stem BS-Roformer")
+        stems = base.stems | companions(audio.mix, work_dir)
+        return StemBundle(audio, base.guitar, stems, self.name)
+
+
 class DemucsSeparator:
     """Run or reuse six aligned Demucs stems."""
 

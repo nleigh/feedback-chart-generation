@@ -35,6 +35,10 @@ describe('FileDropzone Component', () => {
     expect(summary.closest('details').open).toBe(true);
     const preset = screen.getByLabelText('Pipeline preset');
     expect(preset.value).toBe('default');
+    const separator = screen.getByLabelText('Stem separator');
+    expect(separator.value).toBe('');
+    fireEvent.change(separator, { target: { value: 'stem_fission' } });
+    expect(onChange).toHaveBeenLastCalledWith({ separator: 'stem_fission' });
     fireEvent.change(preset, { target: { value: 'low_vram' } });
     expect(onChange).toHaveBeenLastCalledWith({ preset: 'low_vram' });
 

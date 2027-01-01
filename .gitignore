@@ -13,6 +13,7 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv-stem-fission/
 .venv311/
 venv/
 env/

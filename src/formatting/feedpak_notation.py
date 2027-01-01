@@ -6,8 +6,10 @@ from collections import defaultdict
 from typing import Any
 
 from src.ml.lead_tab_refiner import STANDARD_OPEN_MIDI
+from src.formatting.meter import signature_pair
 
 _STANDARD_DURS: tuple[tuple[float, int, int], ...] = (
+    (6.0, 1, 1),
     (4.0, 1, 0),
     (3.0, 2, 1),
     (2.0, 2, 0),
@@ -25,7 +27,7 @@ def _quantize_duration_beats(dur_beats: float) -> tuple[int, int]:
     best_dur = 8
     best_dot = 0
     best_err = 1e9
-    clamped = max(0.125, min(4.0, float(dur_beats)))
+    clamped = max(0.125, min(6.0, float(dur_beats)))
     for length, denom, dots in _STANDARD_DURS:
         err = abs(length - clamped)
         if err < best_err:
@@ -82,6 +84,8 @@ def build_feedback_notation_payload(
             measure_starts.append((m, float(b["time"]), idx))
     if not measure_starts:
         measure_starts = [(1, float(ordered_beats[0]["time"]), 0)]
+    elif measure_starts[0][2] > 0:
+        measure_starts.insert(0, (0, float(ordered_beats[0]["time"]), 0))
 
     ts_map = sorted(
         time_signatures or [{"time": 0.0, "ts": [4, 4]}],
@@ -89,12 +93,12 @@ def build_feedback_notation_payload(
     )
 
     def _ts_at(t_sec: float) -> list[int]:
-        cur = [4, 4]
+        cur = list(signature_pair(ts_map[0]) or (4, 4))
         for ev in ts_map:
             if float(ev.get("time", 0.0)) <= t_sec + 1e-3:
-                raw = ev.get("ts")
-                if isinstance(raw, (list, tuple)) and len(raw) == 2:
-                    cur = [int(raw[0]), int(raw[1])]
+                raw = signature_pair(ev)
+                if raw is not None:
+                    cur = list(raw)
         return cur
 
     parsed_notes: list[dict[str, Any]] = []
@@ -141,23 +145,25 @@ def build_feedback_notation_payload(
     prev_tempo: float | None = None
 
     for m_pos, (m_num, m_start, beat_idx) in enumerate(measure_starts):
+        ts = _ts_at(m_start)
         if m_pos + 1 < len(measure_starts):
             m_end = measure_starts[m_pos + 1][1]
             next_beat_idx = measure_starts[m_pos + 1][2]
         else:
+            last = float(ordered_beats[-1]["time"])
             step = (
-                (ordered_beats[beat_idx + 1]["time"] - m_start)
-                if beat_idx + 1 < len(ordered_beats)
+                last - float(ordered_beats[-2]["time"])
+                if len(ordered_beats) > 1
                 else 0.5
             )
-            m_end = m_start + max(0.5, step * 4.0)
-            next_beat_idx = len(ordered_beats)
+            next_beat_idx = max(len(ordered_beats), beat_idx + ts[0])
+            m_end = last + step * (next_beat_idx - len(ordered_beats) + 1)
 
         m_beats_count = max(1, next_beat_idx - beat_idx)
         m_dur = max(0.25, m_end - m_start)
-        sec_per_beat = m_dur / float(m_beats_count)
+        quarter_count = m_beats_count * 4.0 / ts[1]
+        sec_per_beat = m_dur / quarter_count
         tempo = round(60.0 / max(0.15, sec_per_beat), 2)
-        ts = _ts_at(m_start)
 
         m_notes = [n for n in parsed_notes if m_start - 0.015 <= n["t"] < m_end - 0.015]
         grouped: list[list[dict[str, Any]]] = []
@@ -169,7 +175,7 @@ def build_feedback_notation_payload(
 
         voice_beats: list[dict[str, Any]] = []
         if not grouped:
-            rest_dur, rest_dot = _quantize_duration_beats(float(m_beats_count))
+            rest_dur, rest_dot = _quantize_duration_beats(quarter_count)
             rest_beat: dict[str, Any] = {
                 "t": round(m_start, 3),
                 "dur": rest_dur,

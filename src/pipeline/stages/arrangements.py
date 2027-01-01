@@ -229,7 +229,7 @@ def build_lead_arrangement(state: SongState) -> None:
     musicxml_path = None
     if "musicxml" in state.config.exporters:
         exporter = state.registry.resolve("exporter", "musicxml")
-        musicxml_path = exporter.export(
+        artifact = exporter.export(
             RefinedArrangementBundle(
                 title,
                 artist,
@@ -241,7 +241,10 @@ def build_lead_arrangement(state: SongState) -> None:
             ),
             work_dir,
             state.config,
-        ).path
+        )
+        musicxml_path = artifact.path
+        if artifact.diagnostics:
+            state.export_diagnostics["musicxml"] = artifact.diagnostics
 
     state.anchors = anchors
     state.dd_levels = dd_levels

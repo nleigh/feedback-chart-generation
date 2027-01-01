@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
 
 import pytest
 import torch
 
-_FRET_T5_SRC = (
-    Path(__file__).resolve().parents[2]
-    / "scratch"
-    / "tart-trial"
-    / "upstream"
-    / "t5_fretting_transformer"
-    / "src"
-)
+from src.config import resolve_tart_trial
+
+_FRET_T5_SRC = resolve_tart_trial() / "upstream" / "t5_fretting_transformer" / "src"
 
 if _FRET_T5_SRC.is_dir() and str(_FRET_T5_SRC) not in sys.path:
     sys.path.insert(0, str(_FRET_T5_SRC))
 
 if not (_FRET_T5_SRC / "fret_t5" / "constrained_generation.py").is_file():
     pytest.skip(
-        "Local scratch/tart-trial upstream checkout not present",
+        "Local TART upstream checkout not present",
         allow_module_level=True,
     )
 

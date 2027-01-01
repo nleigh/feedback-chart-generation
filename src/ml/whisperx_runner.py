@@ -27,7 +27,9 @@ except Exception as e:
     )
 torch: Any
 try:
-    import torch
+    import torch as torch_module
+
+    torch = torch_module
 except Exception:
     torch = None
 
@@ -47,9 +49,6 @@ def _can_use_cuda() -> bool:
 
     if torch is None or not hasattr(torch, "cuda") or not torch.cuda.is_available():
         return False
-    # If whisperx is mocked in tests, let the mock handle CUDA
-    if whisperx is not None and type(whisperx).__name__ == "MagicMock":
-        return True
     if sys.platform == "win32":
         import ctypes
 
@@ -134,7 +133,7 @@ def transcribe_lyrics(
                 raise
 
         if result["language"] == "unknown":
-            result = model.transcribe(audio, language=language, verify_language=True)
+            result = model.transcribe(audio, language=None)
 
         segments = result.get("segments", [])
         if not segments:
@@ -145,7 +144,7 @@ def transcribe_lyrics(
                 language_code=result["language"], device=device
             )
 
-            result_aligned, _ = whisperx.align(
+            result_aligned = whisperx.align(
                 segments,
                 align_model,
                 align_metadata,
@@ -153,10 +152,7 @@ def transcribe_lyrics(
                 device=device,
                 return_char_alignments=False,
             )
-            if isinstance(result_aligned, dict):
-                word_segments = result_aligned.get("word_segments", [])
-            else:
-                word_segments = []
+            word_segments = result_aligned["word_segments"]
         except Exception as err:
             logging.getLogger(__name__).warning(
                 "WhisperX alignment failed, falling back to segment word splitting: %s",

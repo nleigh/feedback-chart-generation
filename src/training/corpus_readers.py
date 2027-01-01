@@ -21,6 +21,7 @@ class ReferenceTab:
     artist: str = ""
     title: str = ""
     capo: int = 0
+    technique_supervision: bool = True
 
 
 def _note(raw: dict[str, Any], tuning: list[int]) -> CorpusNote:
@@ -38,6 +39,11 @@ def _note(raw: dict[str, Any], tuning: list[int]) -> CorpusNote:
             "string": string,
             "fret": fret,
             "techniques": raw.get("techniques", []),
+            **(
+                {"verified_techniques": raw["verified_techniques"]}
+                if "verified_techniques" in raw
+                else {}
+            ),
             "bend_points": raw.get("bend_points", []),
         }
     )
@@ -345,6 +351,27 @@ def read_local_tab(path: Path, tuning: list[int]) -> ReferenceTab:
             artist=metadata.get("artist", ""),
             title=metadata.get("title", ""),
         )
+    from src.training.open_technique_corpora import requires_technique_mask
+    from src.training.corpus_schema import validate_source_groups
+
+    validate_source_groups([{**data, "split": "train"}])
+    if requires_technique_mask(data):
+        global_classes = data.get("verified_techniques", [])
+        if not isinstance(global_classes, list) or not all(
+            isinstance(c, str) for c in global_classes
+        ):
+            raise ValueError("Invalid verified technique classes")
+        for item in data["lead_notes"]:
+            verified = item.setdefault("verified_techniques", global_classes)
+            if (
+                not isinstance(verified, list)
+                or not all(isinstance(c, str) for c in verified)
+                or (
+                    "verified_techniques" in data
+                    and not set(verified) <= set(global_classes)
+                )
+            ):
+                raise ValueError("Note exceeds verified technique classes")
     effective = list(data.get("effective_open_midi", tuning))
     return ReferenceTab(
         effective,
@@ -353,4 +380,5 @@ def read_local_tab(path: Path, tuning: list[int]) -> ReferenceTab:
         artist=data.get("artist", ""),
         title=data.get("title", ""),
         capo=int(data.get("capo", 0)),
+        technique_supervision=data.get("technique_supervision", True) is True,
     )

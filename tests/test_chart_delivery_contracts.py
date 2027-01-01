@@ -63,6 +63,7 @@ def test_pickup_and_waltz_survive_gp5(tmp_path: Path) -> None:
     assert gp.parse(str(dest)).measureHeaders[1].timeSignature.numerator == 3
 
 
+@pytest.mark.usefixtures("isolated_recipe_assets")
 def test_recipe_detects_replaced_weights(tmp_path: Path) -> None:
     from src.pipeline.chart_long_audio_cli import _recipe_identity
 

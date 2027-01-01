@@ -13,6 +13,7 @@ from src.config import PROJECT_ROOT
 from src.pipeline.chart_options import (
     DEFAULT_MUSCRIPTOR_SELECTION,
     MUSCRIPTOR_MODEL_CHOICES,
+    SEPARATOR_CHOICES,
     VALID_CORROBORATORS,
     VALID_QA_MODES,
     add_pipeline_arguments,
@@ -78,7 +79,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--demucs", action="store_true", default=True)
     parser.add_argument("--no-demucs", dest="demucs", action="store_false")
-    parser.add_argument("--separator", choices=("auto", "roformer", "demucs", "none"))
+    parser.add_argument("--separator", choices=SEPARATOR_CHOICES)
     parser.add_argument(
         "--lead-rhythm-sep", choices=("auto", "on", "off"), default="auto"
     )

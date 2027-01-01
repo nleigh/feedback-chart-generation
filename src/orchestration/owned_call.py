@@ -8,6 +8,25 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+async def cancel_and_drain(work: asyncio.Task[object]) -> None:
+    """Stop an owned task once and preserve cleanup failures across cancellation."""
+    from src.orchestration.owned_directory import cleanup_is_uncertain
+
+    work.cancel()
+    cancelled = None
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if not work.cancelled():
+        error = work.exception()
+        if error is not None and cleanup_is_uncertain(error):
+            raise error
+    if cancelled is not None:
+        raise cancelled
+
+
 async def run_owned_call(
     function: Callable[P, R], *args: P.args, **kwargs: P.kwargs
 ) -> R:

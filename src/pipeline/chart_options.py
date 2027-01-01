@@ -13,7 +13,8 @@ FRONTIER_PROVIDERS = ("openai", "gemini", "anthropic")
 VALID_QA_MODES: tuple[str, ...] = ("none", "local", "frontier", "both")
 
 ChartPreset = Literal["default", "fast", "low_vram", "full_band"]
-StemSeparator = Literal["auto", "roformer", "demucs", "none"]
+StemSeparator = Literal["auto", "roformer", "demucs", "stem_fission", "none"]
+SEPARATOR_CHOICES: tuple[str, ...] = get_args(StemSeparator)
 PitchBackend = Literal["tart", "muscriptor_lora"]
 ChartCorroborator = Literal["auto", "muscriptor", "yourmt3", "off"]
 

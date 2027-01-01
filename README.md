@@ -43,6 +43,15 @@ flowchart LR
     Refine --> GP5["Guitar Pro 5 (Python exporter)"]
 ```
 
+## Review a draft
+
+In [Chart Studio](docs/cli-and-studio.md#recovery-and-review), save a named
+snapshot before a difficult edit. Select a phrase to preview matching
+fingerings in other repeats, audition the matches and apply only the ones
+you choose. Check the pulse and bar lines, especially around pickups.
+When exporting GP5 or MusicXML, inspect the conversion report for changes
+to timing, sustain and techniques. Keep the FeedPak as the editable source.
+
 ## Inputs and outputs
 
 | Direction | Format | Where to use it |
@@ -155,7 +164,7 @@ uv run --no-sync feedback-chart-generation chart "path/to/song.wav" --title "Son
 
 | Option | Values |
 | --- | --- |
-| `--separator` | `auto`, `roformer`, `demucs`, `none` |
+| `--separator` | `auto`, `roformer`, `demucs`, [`stem_fission`](docs/stem-fission.md), `none` |
 | `--stage1-backend` | `tart`, `kong_stage1`, `muscriptor_lora`, `guitar_tab_crnn` |
 | `--stage1-ckpt` | Explicit Stage-1 checkpoint for Kong or TART |
 | `--preset` | `default`, `fast`, `low_vram`, `full_band` |

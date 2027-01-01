@@ -49,12 +49,12 @@ it('stops reconnecting on a receipt hold', async () => {
 });
 
 it('recovers a lost acceptance by id without resending the body', async () => {
-  const request = vi.fn().mockRejectedValueOnce(new TypeError('lost')).mockResolvedValueOnce(Response.json({ job_id: 'accepted' }));
+  const request = vi.fn().mockRejectedValueOnce(new TypeError('lost')).mockResolvedValueOnce(Response.json({ job_id: 'd'.repeat(32) }));
   vi.stubGlobal('fetch', request);
   const form = new FormData();
   const controller = new AbortController();
   const job = await submitSpecialist('', {}, form, controller);
-  expect(job.job_id).toBe('accepted');
+  expect(job.job_id).toBe('d'.repeat(32));
   expect(form.get('submission_id')).toMatch(/^[a-f0-9]{32}$/);
   expect(request).toHaveBeenCalledTimes(2);
   expect(request).toHaveBeenLastCalledWith('/api/submissions/' + form.get('submission_id'), { headers: {}, signal: controller.signal });

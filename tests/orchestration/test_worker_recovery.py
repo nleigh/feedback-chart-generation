@@ -134,7 +134,15 @@ async def test_invalid_configuration_stops_worker(error: Exception) -> None:
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_resumes_after_lost_renewal_reply() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        redis.ConnectionError(),
+        redis.exceptions.ReadOnlyError(),
+        redis.exceptions.MasterDownError("Primary unavailable"),
+    ],
+)
+async def test_heartbeat_resumes_after_lost_renewal_reply(error: Exception) -> None:
     """Keep renewing the same lease after a transient transport error."""
     queue = RedisTaskQueue()
     queue.push_task({"task_id": "job"})
@@ -147,7 +155,7 @@ async def test_heartbeat_resumes_after_lost_renewal_reply() -> None:
         tokens.append(lease.lease_id)
         result = original(lease, duration)
         if len(tokens) == 1:
-            raise BrokerOutcomeUnknown("renew") from redis.ConnectionError()
+            raise BrokerOutcomeUnknown("renew") from error
         renewed.set()
         return result
 

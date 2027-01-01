@@ -29,7 +29,7 @@ async def await_completion(work: asyncio.Future[T]) -> T:
             break
     if cancellation is not None:
         if not work.cancelled():
-            work.exception()
+            raise cancellation from work.exception()
         raise cancellation
     return work.result()
 
